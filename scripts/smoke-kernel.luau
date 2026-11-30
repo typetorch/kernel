@@ -2597,6 +2597,8 @@ if STUDIO_MODE then
 	local first = status().generation.name
 	local reloaded = SMOKE.kernel:reload(owner)
 	check("studio: Reload remounts a fresh clone", reloaded.ok == true and isLocalId(running()) and status().generation.name ~= first and #SMOKE.boots == 2 and #SMOKE.stops == 1 and localSource.Parent == devFolder)
+	local studioReserve = SMOKE.kernel:reserveServer()
+	check("studio: reserveServer refuses (error \"studio\"), nothing reserved", studioReserve.ok == false and studioReserve.error == "studio" and #reservedServers == 0)
 	local sneaky = newInstance("Script", "Sneaky")
 	sneaky.Parent = localSource.Shared
 	local before = status().generation.name
@@ -3191,6 +3193,29 @@ if HEALTH_MODE then
 		local clients = status().clients
 		return clients.ok == 1 and clients.failed == 0 and clients.behind == 0
 	end))
+
+	-- 0.5.9: api:reserveServer(): a reserved server recorded on this server's branch, no teleport, a per-minute cap.
+	local teleportsBefore, reservedBefore = #teleports, #reservedServers
+	local reserved = SMOKE.kernel:reserveServer()
+	local n = reservedBefore + 1
+	check(
+		"reserveServer: ok, the access code and id, this server's branch (dev), no teleport",
+		reserved.ok == true and reserved.accessCode == `code-{n}` and reserved.privateServerId == `ps-new-{n}` and reserved.branch == "dev" and reserved.error == nil and #teleports == teleportsBefore
+	)
+	check("reserveServer: the private record says branch dev, no pin, with the code (it boots the dev head)", (function()
+		local record = dataStore.data[`private/ps-new-{n}`]
+		return record ~= nil and record.branch == "dev" and record.code == `code-{n}` and record.pin == nil and record.setBy == 0
+	end)())
+	local other = SMOKE.kernel:reserveServer({ branch = "main" })
+	check("reserveServer: a branch option is ignored (always this server's branch)", other.ok == true and other.branch == "dev" and dataStore.data[`private/{other.privateServerId}`].branch == "dev")
+	local last
+	for _ = 3, Constants.RESERVE_PER_MINUTE + 1 do
+		last = SMOKE.kernel:reserveServer()
+	end
+	check(
+		`reserveServer: at most {Constants.RESERVE_PER_MINUTE} a minute (then "rate limited", nothing reserved)`,
+		last.ok == false and last.error == "rate limited" and last.accessCode == nil and #reservedServers == reservedBefore + Constants.RESERVE_PER_MINUTE
+	)
 
 	-- onClose: the running generation's handler runs from BindToClose; the heartbeat entry goes; no swaps after.
 	local closeDone = false

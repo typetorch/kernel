@@ -3577,6 +3577,44 @@ Api.init({
 	accessCode = function()
 		return if serverType() == "reserved" then ownAccessCode else nil
 	end,
+	-- 0.5.9: api:reserveServer(options?): reserves a server for the GAME's own teleport and records it in the private
+	-- branch registry on THIS server's branch (as newServer does, with no pin), so it boots this branch's head instead
+	-- of the universe's default branch. Never another branch: prod game code must not be able to start dev builds.
+	-- No teleport, no dev check (the caller is the game's server code), at most RESERVE_PER_MINUTE a minute per server.
+	-- Returns { ok, accessCode?, privateServerId?, branch?, error? }; the access code is server-only data.
+	reserveServer = (function()
+		local calls: { number } = {}
+		return function(_options: any?)
+			if RunService:IsStudio() then
+				return { ok = false, error = "studio" }
+			end
+			local branch = myBranch
+			if typeof(branch) ~= "string" or branch == "" then
+				return { ok = false, error = "no branch" }
+			end
+			local now = os.clock()
+			while calls[1] and now - calls[1] >= 60 do
+				table.remove(calls, 1)
+			end
+			if #calls >= Constants.RESERVE_PER_MINUTE then
+				return { ok = false, error = "rate limited", branch = branch }
+			end
+			table.insert(calls, now)
+			if not Registry.branchHead(branch) and not Registry.refreshStoredHead(branch, 3) then
+				return { ok = false, error = `no artifact on branch {branch}`, branch = branch }
+			end
+			local ok, code, privateServerId = pcall(TeleportService.ReserveServer, TeleportService, game.PlaceId)
+			if not ok or typeof(code) ~= "string" or typeof(privateServerId) ~= "string" then
+				return { ok = false, error = `ReserveServer: {if ok then "no access code" else tostring(code)}`, branch = branch }
+			end
+			local saved, err = Registry.setPrivateBranch(privateServerId, branch, 0, nil, code)
+			if not saved then
+				-- Without the record the server would boot the default branch: don't hand out the code.
+				return { ok = false, error = `could not save the branch: {err}`, branch = branch }
+			end
+			return { ok = true, accessCode = code, privateServerId = privateServerId, branch = branch }
+		end
+	end)(),
 })
 
 -- 0.5.0 REMOTE DEBUG (plans/25; RemoteDebug.luau) ---------------------------------------------------------------------
