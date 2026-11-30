@@ -69,6 +69,7 @@ use `:` (roblox-ts calls interface methods that way). Details of each are in the
   `sendUnreliable`, `broadcastUnreliable`, `status`, `logs`, `branches`, `reload`, `rollback`, `switchBranch`,
   `artifacts`, `pinArtifact`, `newServer`, `pinned`, `onPending`, `onDevChanged`, `requestReload`, `experiment`,
   `unpin`, `keys`, `reportError`, `onClose`, `fleetStatus`, `onDeployReport`, `deployReports`, `accessCode`,
+  `reserveServer`,
   `settings`, `settingsStatus`, `onSettingsChanged`, `messagingSubscribe`, `messagingPublish`, `messagingStatus`,
   `onRollCall`, `runDetached`, `setAnalyticsId`, `budgetCount`, `budget`, `onRemoteDebug`, `debugDeclare`,
   `onDebugCommand`, `onDebugColumn`, `onDebugStream`, `debugColumnsChanged`.
@@ -403,6 +404,18 @@ under "Owners and owner switches" below.
   `<key>`. A 404 (an older backend) stops bundles for the server's lifetime; no answer, 429 and 5xx are retried.
   `status().bundles` has the counters (never the URL or the key). Studio and servers without backend settings send
   nothing.
+- The game's own reserved servers (0.5.9): `api:reserveServer(options?)` reserves a server
+  (`TeleportService:ReserveServer`) and records it in the private branch registry (`private/<PrivateServerId>`, with
+  the access code, no pin, `setBy` 0) on THIS server's branch, so it boots this branch's head the way a `newServer`
+  server does, instead of the universe's default branch (a game-made reserved server has no record otherwise, so a
+  dev branch's players would land on the prod build). It does NOT teleport: the game teleports with its own
+  `TeleportOptions` (`ReservedServerAccessCode`, `SetTeleportData`). No dev check (it is the game's own server code),
+  but never another branch: prod game code must not be able to start dev builds, so `options` is ignored for now. At
+  most `RESERVE_PER_MINUTE` (20) calls per sliding minute per server (each is a ReserveServer and a DataStore
+  UpdateAsync). Yields. Returns `{ ok, accessCode?, privateServerId?, branch?, error? }`, `error` = `"studio"`,
+  `"rate limited"`, `"no branch"`, `"no artifact on branch <b>"`, `"ReserveServer: ..."` or `"could not save the
+  branch: ..."` (the code is never handed out without its record). The access code is server-only data. Its presence
+  marks a 0.5.9 kernel (the framework's `TypeTorch.reserveServer`).
 
 ## Development
 

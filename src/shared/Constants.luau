@@ -7,7 +7,7 @@ return {
 	-- The single version source: package.json "version" must match (typetorch kernel deploy checks). The build (git
 	-- commit) and content hash are stamped by kernel deploy as attributes on ServerScriptService.TypeTorchKernel
 	-- (KernelCommit, KernelHash); see status().kernelBuild.
-	KERNEL_VERSION = "0.5.8",
+	KERNEL_VERSION = "0.5.9",
 
 	-- The kernel's DataStore: durable heads, deployments, private records, events, and (0.3.8) the signed settings.
 	DATASTORE = "TypeTorch",
@@ -132,6 +132,9 @@ return {
 	FLEET_QUEUE_MAX = 100,
 	-- At most this many requests per minute (burst 10), whatever happens: HttpService's 500/min is the game's too.
 	FLEET_RATE_PER_MINUTE = 30,
+	-- 0.5.9: api:reserveServer() (game code reserving a server on this server's branch) at most this many times per
+	-- sliding minute per server: each call is a ReserveServer plus a DataStore UpdateAsync (the private/<id> record).
+	RESERVE_PER_MINUTE = 20,
 	-- One alert per code per this many seconds (an error spike: 5 minutes).
 	FLEET_ALERT_GAP = 60,
 	FLEET_SPIKE_GAP = 300,

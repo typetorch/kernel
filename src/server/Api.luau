@@ -11,7 +11,7 @@ local entries: { [Script]: any } = {}
 -- 0.3.8: detached jobs (api:runDetached): counters and the running ones ({ generation name, started }), server-wide.
 local detached = { running = 0, started = 0, finished = 0, failed = 0, slow = 0, nextId = 0, jobs = {}, lastError = nil }
 local services = nil -- set by the kernel: { Access, Transport, Logs, status, branchList, artifacts, reload, rollback,
--- switchBranch, pinArtifact, newServer, requestReload, unpin, experiment, KERNEL_BUILD, keys, reportError, fleetStatus,
+-- switchBranch, pinArtifact, newServer, reserveServer (0.5.9), requestReload, unpin, experiment, KERNEL_BUILD, keys, reportError, fleetStatus,
 -- addReportListener, deployReports, accessCode }. 0.3.2: reload, rollback, switchBranch, pinArtifact and unpin run
 -- on a kernel thread (the caller waits).
 
@@ -278,6 +278,17 @@ function Api.forEntry(entry: Script)
 	-- Server-only data: never send it to a client.
 	function api:accessCode()
 		return services.accessCode()
+	end
+	-- Kernel 0.5.9 (additive): the game's own reserved servers. Reserves a server (TeleportService:ReserveServer) and
+	-- records it in the private branch registry on THIS server's branch, so it boots this branch's head like a newServer
+	-- server instead of the universe's default branch. It does NOT teleport: the game teleports with its own
+	-- TeleportOptions (ReservedServerAccessCode = accessCode, SetTeleportData). Never another branch (prod game code
+	-- must not start dev builds); `options` is reserved for later and ignored. No dev check; at most RESERVE_PER_MINUTE
+	-- (20) calls a minute per server. Yields. Returns { ok, accessCode?, privateServerId?, branch?, error? }; error =
+	-- "studio" | "rate limited" | "no branch" | "no artifact on branch <b>" | "ReserveServer: ..." | "could not save the
+	-- branch: ...". The access code is server-only data: never send it to a client. Its presence marks a 0.5.9 kernel.
+	function api:reserveServer(options: any?)
+		return services.reserveServer(options)
 	end
 
 	-- Kernel 0.3.8 (additive): the signed settings record (plans/20; Settings.luau). SERVER ONLY: it holds tokens (fleet,
