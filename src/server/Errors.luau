@@ -74,6 +74,18 @@ local kinds: { [string]: any } = {} -- fp -> { template, stack?, top, realm, tot
 local kindCount = 0
 local items: { [string]: any } = {} -- "fp|realm|build|branch|minute" -> item
 local itemCount = 0
+-- 0.5.10 (audit S7): client errors (untrusted: an exploiting client can make up any number of kinds) may hold at most
+-- half of the kinds and of the items, so client noise never starves the server's own errors.
+local clientKindCount = 0
+local clientItemCount = 0
+local CLIENT_KINDS_MAX = math.floor(Constants.ERRORS_KINDS_MAX / 2)
+local CLIENT_ITEMS_MAX = math.floor(Constants.ERRORS_ITEMS_MAX / 2)
+local function itemGone(item)
+	itemCount -= 1
+	if item.realm == "client" then
+		clientItemCount -= 1
+	end
+end
 local logQueue = {} -- LogService error lines waiting for the ScriptContext dedup: { text, at }
 local scriptSeen: { [string]: number } = {} -- ScriptContext messages in the last 2 s (dedup)
 local clientAt: { [any]: number } = {} -- player -> clock of their last accepted batch
@@ -354,22 +366,30 @@ end
 -- Recording -----------------------------------------------------------------------------------------------------------
 
 local function newKind(fp: string, described, realm: string): boolean
-	if kindCount >= Constants.ERRORS_KINDS_MAX then
-		-- Full: forget the kind seen longest ago that has nothing waiting.
+	-- Full (a client kind: the client half is full): forget the kind seen longest ago that has nothing waiting (for a
+	-- client kind, a client one).
+	local clientFull = realm == "client" and clientKindCount >= CLIENT_KINDS_MAX
+	if kindCount >= Constants.ERRORS_KINDS_MAX or clientFull then
 		local oldest, oldestAt = nil, math.huge
 		for key, kind in kinds do
-			if kind.waiting == 0 and kind.seenAt < oldestAt then
+			if kind.waiting == 0 and kind.seenAt < oldestAt and (not clientFull or kind.realm == "client") then
 				oldest, oldestAt = key, kind.seenAt
 			end
 		end
 		if not oldest then
 			return false
 		end
+		if kinds[oldest].realm == "client" then
+			clientKindCount -= 1
+		end
 		kinds[oldest] = nil
 		kindCount -= 1
 	end
 	kinds[fp] = { template = described.template, stack = described.stack, top = described.top, realm = realm, total = 0, seenAt = deps.clock(), stackSent = described.stack == nil, waiting = 0 }
 	kindCount += 1
+	if realm == "client" then
+		clientKindCount += 1
+	end
 	return true
 end
 
@@ -385,7 +405,7 @@ end
 local function merge(key: string, other)
 	local item = items[key]
 	if not item then
-		if itemCount >= Constants.ERRORS_ITEMS_MAX then
+		if itemCount >= Constants.ERRORS_ITEMS_MAX or (other.realm == "client" and clientItemCount >= CLIENT_ITEMS_MAX) then
 			stats.dropped.items += other.count
 			local kind = kinds[other.fp]
 			if kind then
@@ -395,6 +415,9 @@ local function merge(key: string, other)
 		end
 		items[key] = other
 		itemCount += 1
+		if other.realm == "client" then
+			clientItemCount += 1
+		end
 		return
 	end
 	local total = item.count + other.count
@@ -463,13 +486,16 @@ function Errors.record(realm: string, message: any, stack: any, n: number?, info
 	local key = `{fp}|{realm}|{info.build or ""}|{info.branch or ""}|{minute}`
 	local item = items[key]
 	if not item then
-		if itemCount >= Constants.ERRORS_ITEMS_MAX then
+		if itemCount >= Constants.ERRORS_ITEMS_MAX or (realm == "client" and clientItemCount >= CLIENT_ITEMS_MAX) then
 			stats.dropped.items += n
 			return nil
 		end
 		item = { fp = fp, realm = realm, branch = info.branch, build = info.build, count = 0, firstAt = at, lastAt = at, pids = {}, pidSet = {} }
 		items[key] = item
 		itemCount += 1
+		if realm == "client" then
+			clientItemCount += 1
+		end
 		kind.waiting += 1
 	end
 	local total = item.count + n
@@ -667,7 +693,7 @@ function Errors.buildBatch()
 	for key, item in items do
 		if now - item.lastAt > Constants.ERRORS_MAX_AGE * 1000 then
 			items[key] = nil
-			itemCount -= 1
+			itemGone(item)
 			stats.dropped.old += item.count
 			local kind = kinds[item.fp]
 			if kind then
@@ -721,9 +747,10 @@ end
 -- Takes the batch's items out of the waiting set (new errors meanwhile start new items).
 local function detach(taken)
 	for key in taken do
-		if items[key] then
+		local item = items[key]
+		if item then
 			items[key] = nil
-			itemCount -= 1
+			itemGone(item)
 		end
 	end
 end
@@ -994,9 +1021,9 @@ function Errors._reset()
 	table.clear(cache)
 	cacheSize, cacheVersion = 0, -1
 	table.clear(kinds)
-	kindCount = 0
+	kindCount, clientKindCount = 0, 0
 	table.clear(items)
-	itemCount = 0
+	itemCount, clientItemCount = 0, 0
 	table.clear(logQueue)
 	table.clear(scriptSeen)
 	table.clear(clientAt)

@@ -363,6 +363,10 @@ do
 	local encoded = serde.encode("json", { a = `x {secret} y`, b = secret })
 	local scrubbed, count = Bundle.scrub(encoded, { secret })
 	check("Bundle.scrub: plain and JSON-escaped copies are replaced", not string.find(scrubbed, "ghi", 1, true) and count >= 2 and serde.decode("json", scrubbed).b == "<key>", scrubbed)
+	-- 0.5.10 (audit S8): escaped slashes, and a line cut short (a 12+ character piece of the key).
+	local token = "slash/token-0123456789abcdef"
+	local cut, cutCount = Bundle.scrub('{"a":"slash\\/token-0123456789abcdef","b":"key slash/token-0123"}', { token })
+	check("Bundle.scrub: escaped slashes and a 12+ character piece go too", cutCount == 2 and not string.find(cut, "token-0123", 1, true), cut)
 end
 
 -- 6. Retries and the 404 stop ---------------------------------------------------------------------------------------------

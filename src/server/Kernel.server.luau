@@ -852,9 +852,20 @@ Signing.configure({
 })
 
 -- Registry merges: a signed prod head is never pushed out of the stores' copies by an unsigned one.
-Registry.setTrust(function(branch: string, head)
+Registry.setTrust(function(branch: string, head, listing: boolean?)
 	if trustedProd(branch, head) then
 		return "trusted"
+	end
+	-- 0.5.10 (audit S5): a deployment entry to list: signed (any channel) is enough; a signed one that doesn't verify
+	-- may come right after a key rotation, so the keys are re-read once (rate-limited, yields) as verifyDeploy does.
+	if listing == true and (head.sig ~= nil or head.sigF ~= nil) then
+		if Signing.verifyHead(branch, head) then
+			return "trusted"
+		end
+		local _, changed = Signing.refresh("failure")
+		if changed and Signing.verifyHead(branch, head) then
+			return "trusted"
+		end
 	end
 	local state = Registry.state()
 	local configured = state.channels[branch]
@@ -1558,8 +1569,10 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 	})
 	Errors.start({ scriptContext = game:GetService("ScriptContext"), logService = game:GetService("LogService"), players = Players })
 	Transport.onKernel(Constants.CHANNEL_ERRORS, function(player: Player, payload)
-		Errors.fromClient(player, payload)
-		Bundle.fromClient(player, payload) -- 0.5.3: kept for a debug bundle after the player left
+		-- 0.5.10 (audit S7): the bundle keeps only batches Errors took (its per-player rate limit applies to both).
+		if Errors.fromClient(player, payload) > 0 then
+			Bundle.fromClient(player, payload) -- 0.5.3: kept for a debug bundle after the player left
+		end
 	end)
 end
 
@@ -2525,9 +2538,12 @@ end
 
 -- The seq a pin on `branch` must stay at: the branch head's seq (or the pinned deploy's, if it's newer on that branch).
 local function pinSeq(branch: string, entry): number
-	local head = if requiresSignatures(branch) then signedHead(branch) else Registry.branchHead(branch)
+	local signedOnly = requiresSignatures(branch)
+	local head = if signedOnly then signedHead(branch) else Registry.branchHead(branch)
 	local seq = if head and typeof(head.seq) == "number" then head.seq else 0
-	if entry.branch == branch and typeof(entry.seq) == "number" then
+	-- 0.5.10 (audit S5): on a signed-only server an entry's seq counts only when the entry verifies (the deployment list
+	-- is game-writable: a forged seq of 2^53 would make this server ignore every later deploy).
+	if entry.branch == branch and typeof(entry.seq) == "number" and (not signedOnly or trustedProd(branch, entry)) then
 		seq = math.max(seq, entry.seq)
 	end
 	return seq
@@ -3104,10 +3120,26 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 	local clientWarnAt = -math.huge
 	local lastClientFailure = nil
 
+	-- 0.5.10 (audit S7): untrusted clients report at most CLIENT_REPORTS_PER_MINUTE times a minute (a real client
+	-- reports once per generation start, plus its retry and a re-sent start); the rest are dropped.
+	local reportTimes: { [Player]: { number } } = {}
+	Players.PlayerRemoving:Connect(function(player)
+		reportTimes[player] = nil
+	end)
 	local function onClientStatus(player: Player, info)
 		if typeof(info) ~= "table" or typeof(info.g) ~= "string" or #info.g == 0 or #info.g > 120 then
 			return
 		end
+		local times = reportTimes[player] or {}
+		reportTimes[player] = times
+		local now = os.clock()
+		while times[1] and now - times[1] >= 60 do
+			table.remove(times, 1)
+		end
+		if #times >= (Constants.CLIENT_REPORTS_PER_MINUTE or 20) then
+			return
+		end
+		table.insert(times, now)
 		local ok = info.ok == true
 		local entry = {
 			generation = info.g,
@@ -3431,6 +3463,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 	end
 end
 
+local seenPins: { [string]: number } = {} -- 0.5.10: signed pins this server acted on (sig|sigF -> os.clock())
 local function onPinMessage(message)
 	local ok, data = pcall(HttpService.JSONDecode, HttpService, message.Data)
 	if not ok or typeof(data) ~= "table" then
@@ -3463,6 +3496,22 @@ local function onPinMessage(message)
 			refuse("pin", whyNot or "bad signature", { assetId = data.a, by = data.by, unpin = data.unpin or nil })
 			return
 		end
+	end
+	-- 0.5.10 (audit S6): a signed pin is good once per server: one seen before, or sent before the last pin this server
+	-- acted on, is a replay (within PIN_MAX_AGE, an old pin re-sent after an unpin would re-pin the server).
+	if signedOnly then
+		local now = os.clock()
+		for sig, at in seenPins do
+			if now - at > Constants.PIN_MAX_AGE * 2 then
+				seenPins[sig] = nil
+			end
+		end
+		local sigKey = `{tostring(data.sig)}|{tostring(data.sigF)}`
+		if seenPins[sigKey] or (lastPin and typeof(lastPin.sentMs) == "number" and data.t < lastPin.sentMs) then
+			warn(`[TypeTorch] pin message ignored: a replay (seen before, or sent before the last pin this server acted on)`)
+			return
+		end
+		seenPins[sigKey] = now
 	end
 	if not Access.isOwnerUserId(data.by) then
 		warn(`[TypeTorch] pin message ignored: {data.by} is not an owner`)
@@ -3831,6 +3880,8 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			local list = {}
 			if RemoteDebug.collectSecrets then
 				RemoteDebug.collectSecrets(Registry.settings.copy(), list)
+				-- 0.5.10 (audit S8): the remote-claude store's tokens too, as RemoteDebug scrubs them.
+				RemoteDebug.collectSecrets(Api.persistPeek("remoteClaude"), list, 5, true)
 			end
 			return list
 		end,
@@ -4042,6 +4093,19 @@ task.spawn(function()
 	Signing.refresh("boot")
 	keysRead = true
 end)
+-- 0.5.10 (audit S1): the settings read waits for the key asset too (up to just before KEYS_BOOT_WAIT, inside the same
+-- boot gate), and the copy held is re-checked whenever the keys change, so a record signed only by a fallback key the
+-- key asset revokes never sticks.
+if Registry.settings.configure then
+	Registry.settings.configure({
+		keysPending = function()
+			return not keysRead and serverType() ~= "studio" and os.clock() < kernelStartedAt + Constants.KEYS_BOOT_WAIT - 0.25
+		end,
+	})
+end
+if Registry.settings.recheck then
+	Signing.configure({ onKeysChanged = Registry.settings.recheck })
+end
 Registry.start() -- 0.3.8: the signed settings (one DataStore read; the sync loop retries a failure)
 Registry.startBootReads() -- the MemoryStore and DataStore copies of the heads, in parallel
 task.spawn(Registry.refreshDeployments, 0) -- the deployment list (last-known-good candidates)
