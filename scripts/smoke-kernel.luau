@@ -733,7 +733,7 @@ end
 
 local function keyValueStore()
 	local data = {}
-	local store = { data = data, failGets = {}, reads = {} } -- failGets[key] = n: the next n reads of key throw
+	local store = { data = data, failGets = {}, reads = {}, updates = {}, failUpdates = 0 } -- failGets[key] = n: the next n reads of key throw; failUpdates = n: the next n UpdateAsync calls throw (0.5.10)
 	function store:GetAsync(key)
 		self.reads[key] = (self.reads[key] or 0) + 1 -- 0.3.5 `--durable`: the read budget
 		simWait(if self.latencyName == "memory" then "memoryGet" elseif string.sub(tostring(key), 1, 8) == "private/" then "privateGet" elseif key == "settings" then "settingsGet" else "datastoreGet")
@@ -747,6 +747,11 @@ local function keyValueStore()
 		data[key] = deepCopy(value)
 	end
 	function store:UpdateAsync(key, transform)
+		self.updates[key] = (self.updates[key] or 0) + 1
+		if self.failUpdates > 0 then
+			self.failUpdates -= 1
+			error("UpdateAsync failed (smoke)")
+		end
 		local new = transform(deepCopy(data[key]))
 		if new ~= nil then
 			data[key] = deepCopy(new)
@@ -2362,6 +2367,25 @@ if CLIENT_MODE then
 		local report = lastReport()
 		return report ~= nil and report.g == "aaaaaaa-111111#1" and report.ok == true
 	end)
+	-- 0.5.10 (audit C1): a start that fails while the server moves on (a rollback during the client's retry wait): the
+	-- client starts the new generation instead of stopping with nothing running.
+	Constants.CLIENT_RETRY_SECONDS = 1
+	clientTree("ddddddd-444444#4", 10)
+	root:SetAttribute("ActiveGeneration", "ddddddd-444444#4")
+	task.wait(0.3) -- D failed its first start; the client waits to retry
+	local mark = #firedToServer
+	SMOKE.clientFailures["aaaaaaa-111111#1"] = 0
+	root:SetAttribute("ActiveGeneration", "aaaaaaa-111111#1")
+	check("client: a failed start overlapping a rollback still starts the generation the server runs now", waitFor("A after D", function()
+		for index = mark + 1, #firedToServer do
+			local call = firedToServer[index]
+			if call[3] == "__tt/client" and call[4].g == "aaaaaaa-111111#1" and call[4].ok == true then
+				return true
+			end
+		end
+		return false
+	end, 6))
+	Constants.CLIENT_RETRY_SECONDS = 0.1
 	local stopsBefore = SMOKE.clientKernel
 	root:SetAttribute("ActiveGeneration", nil)
 	root:SetAttribute("Hold", "start")
@@ -2494,6 +2518,20 @@ if DURABLE_MODE then
 	task.wait(Constants.POLL_SECONDS * 3)
 	check("durable: a lower seq in the DataStore copy is ignored", running() == "lllllll-121212" and devHead(memoryStore).seq == 46)
 	check("durable: no deploy message was involved", status().lastMessage == nil)
+	-- 0.5.10 (audit C3): MemoryStore down during a deploy (no winner): a server writes the durable copy only after a
+	-- random wait, and not at all when the durable copy already holds the head (the CLI wrote it).
+	memoryStore.failUpdates = math.huge
+	Constants.DURABLE_FALLBACK_JITTER = 0.3
+	local updatesBefore = dataStore.updates.heads or 0
+	dataStore.data.heads.dev = cliHead(47, 1012, "lllllll-121212")
+	publish("TypeTorch/deploy", { b = "dev", a = 1012, i = "lllllll-121212", s = 47, c = "lllllll", ch = "dev", t = nowMs() })
+	task.wait(1)
+	check("durable: MemoryStore down, the durable copy already has the deploy: no durable heads write", (dataStore.updates.heads or 0) == updatesBefore, (dataStore.updates.heads or 0) - updatesBefore)
+	publish("TypeTorch/deploy", { b = "dev", a = 1012, i = "lllllll-121212", s = 48, c = "lllllll", ch = "dev", t = nowMs() })
+	check("durable: MemoryStore down, a deploy the durable copy lacks is written after the jitter", waitFor("durable #48", function()
+		return devHead(dataStore) ~= nil and devHead(dataStore).seq == 48
+	end, 3))
+	memoryStore.failUpdates = 0
 	finish()
 end
 if VIP_MODE then
