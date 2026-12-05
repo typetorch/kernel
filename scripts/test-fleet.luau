@@ -30,6 +30,7 @@ local Constants = luau.load(fs.readFile("src/shared/Constants.luau"), { debugNam
 local http = {
 	RequestAsync = function(_, request)
 		table.insert(requests, { at = clock, path = string.sub(request.Url, #"https://fleet.example.test" + 1), url = request.Url, auth = request.Headers.Authorization, body = request.Body })
+		local answer = if type(answer) == "function" then answer(request) else answer
 		if answer == "netfail" then
 			error("HttpError: NetFail", 0)
 		elseif answer == "dns" then
@@ -362,6 +363,33 @@ do
 	advance(1)
 	local beat = requests[mark + 1]
 	check("secret: the heartbeat's Authorization is the Secret object itself (not a string)", beat ~= nil and typeof(beat.auth) == "table" and beat.auth.prefix == "Bearer ")
+	-- 1b. The backend refuses the Secret (a value mistyped in Creator Hub) while the inline key is there: the inline key
+	-- at once, one warning naming the secret, and it stays inline on the next settings read.
+	-- The backend takes the inline key only (the Secret's value is wrong).
+	answer = function(request)
+		return if request.Headers.Authorization == "Bearer " .. BACKEND_KEY then "ok" else 401
+	end
+	mark = #requests
+	advance(100)
+	t = Fleet.target()
+	check("secret: a 401 on the Secret switches to the inline key", t ~= nil and t.via == "inline" and t.auth == "Bearer " .. BACKEND_KEY, t and t.via)
+	check("secret: the switch is warned about, naming the secret", said("refused the key from secret typetorch_backend_key") == 1)
+	Fleet.refreshSettings()
+	check("secret: a refused secret isn't taken again on the next read", Fleet.target().via == "inline")
+	local first, inlineAfter = requests[mark + 1], 0
+	for index = mark + 2, #requests do
+		if requests[index].auth == "Bearer " .. BACKEND_KEY then
+			inlineAfter += 1
+		end
+	end
+	check("secret: the Secret went first; later requests (within 100 s: no 300 s hold) use the inline key", first ~= nil and typeof(first.auth) == "table" and inlineAfter >= 1 and inlineAfter == #requests - mark - 1 and Fleet.info().retryIn == nil, inlineAfter)
+	advance(40)
+	local before401 = #requests
+	Fleet.heartbeat()
+	advance(2)
+	local retried = requests[#requests]
+	check("secret: the next heartbeat goes with the inline key and is accepted", #requests == before401 + 1 and retried.auth == "Bearer " .. BACKEND_KEY and Fleet.info().failures == 0, #requests - before401)
+	answer = "ok"
 	-- 2. Named, present, no inline key at all (the CLI stopped writing it): still enabled.
 	use({ url = "https://backend.example.test" }, "typetorch_backend_key")
 	t = Fleet.target()

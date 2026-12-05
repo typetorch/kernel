@@ -98,6 +98,10 @@ local settings = nil -- { url, token, host }
 local settingsError = nil
 local settingsSource = nil -- 0.4.0: "backend" | "fleet" (the settings field the URL and key came from)
 local settingsReadAt = -math.huge
+-- Secrets store: [secret name] = os.clock() when the backend refused it (401/403) while an inline key was there: the
+-- inline key is used instead for SECRET_REFUSED_HOLD seconds (a value mistyped in Creator Hub must not stop heartbeats).
+local secretRefusedAt: { [string]: number } = {}
+local SECRET_REFUSED_HOLD = 600
 
 local queue = {} -- { path, body, attempts, nextAt }, oldest first
 -- `urgent` (0.4.2): a "seq" heartbeat is due; it goes before the queue.
@@ -192,6 +196,8 @@ local function parseSettings(value, nameOf: any?): (any?, string?, string?)
 	local auth, via, problem = nil, nil, nil
 	if nameOf ~= nil and not name then
 		problem = "the secret name isn't valid (letters, digits, _; 1-64; not starting with a digit)"
+	elseif name and inlineOk and secretRefusedAt[name] and os.clock() - secretRefusedAt[name] < SECRET_REFUSED_HOLD then
+		problem = "the backend refused it (401/403): a wrong value in the Secrets Store?"
 	elseif name then
 		local ok, secret, why = pcall(deps.getSecret, name)
 		if ok and secret ~= nil then
@@ -250,7 +256,7 @@ function Fleet.refreshSettings()
 	end
 	local parsed, why, secretProblem = parseSettings(value, nameOf)
 	if secretProblem and parsed then
-		warnOnce("secret", `[TypeTorch] backend key: the secret "{tostring(secretName(nameOf) or "?")}" isn't usable ({string.sub(secretProblem, 1, 120)}); using the inline key from settings.{source}`)
+		warnOnce(`secret {tostring(nameOf)}`, `[TypeTorch] backend key: the secret "{tostring(secretName(nameOf) or "?")}" isn't usable ({string.sub(secretProblem, 1, 120)}); using the inline key from settings.{source}`)
 	end
 	if not parsed then
 		if settingsState ~= "invalid" then
@@ -297,6 +303,9 @@ end
 local function hintFor(code: number?, errorText: string?): string
 	local text = errorText or ""
 	if code == 401 or code == 403 then
+		if settings and settings.via == "secret" then
+			return `the key in secret {settings.secret} is wrong (its value in the Secrets Store, Creator Hub; or its domain doesn't cover {settings.host})`
+		end
 		return if settingsSource == "fleet" then "the fleet token is wrong (settings.fleet.token: run typetorch backend setup)" else "the backend key is wrong (settings.backend.key: run typetorch backend setup)"
 	elseif code == 404 then
 		return `no fleet API at this URL (check settings.{settingsSource or "backend"}.url: typetorch backend setup)`
@@ -343,6 +352,13 @@ end
 -- 0.3.9: a request and all its retries failed (or a 401/403/404, `hold`): nothing is sent until the backoff ends.
 local function noteFailedCycle(code: number?, errorText: string?)
 	local hold = code == 401 or code == 403 or code == 404
+	-- Secrets store: the backend refused the Secret while the record still has the inline key: use that at once.
+	if (code == 401 or code == 403) and settings and settings.via == "secret" and settings.secret and typeof(settings.token) == "string" then
+		secretRefusedAt[settings.secret] = os.clock()
+		deps.warn(`[TypeTorch] fleet API {settings.host} refused the key from secret {settings.secret} ({code}): its value in the Secrets Store is wrong? Using the inline key for {SECRET_REFUSED_HOLD // 60} min`)
+		settings.auth, settings.via = "Bearer " .. settings.token, "inline"
+		return
+	end
 	local host = if settings then settings.host else "?"
 	if typeof(code) == "number" and code >= 400 and code < 500 and not hold and code ~= 429 then
 		-- Another 4xx (a body the API refused): the API is up, so no backoff; the request was dropped.
