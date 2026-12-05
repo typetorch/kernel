@@ -516,6 +516,9 @@ function Messaging.publish(owner, topic: string, data: any, options: any?)
 		warnOnce("queue", `[TypeTorch] messaging: the publish queue is full ({Constants.MESSAGING_QUEUE_MAX}); dropped a message on "{topic}"`)
 		return { ok = false, error = "queue_full" }
 	end
+	-- 0.5.10 (audit C8): a server that only publishes holds the game topic too, so it sees the universe's rate and backs
+	-- off at MESSAGING_TOPIC_SOFT like every subscriber.
+	ensureGameTopic()
 	table.insert(queue, { topic = topic, text = textOrError, at = os.clock(), attempts = 0 })
 	if not senderRunning then
 		senderRunning = true
