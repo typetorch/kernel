@@ -4850,6 +4850,18 @@ if CLIENT_FAIL_MODE then
 		return #list == 1 and list[1].options.ReservedServerAccessCode == "smoke-access-code" and sentTo(player, "__tt/hold")[1] == "move"
 	end, 3))
 	check("client-fail: reported in status().clients and the fleet status `clients`, logged", status().clients.moved == 1 and fleet().clients ~= nil and fleet().clients.resent == 1 and fleet().clients.moved == 1 and hasEvent("client_moved", "userId", 61))
+	-- 0.5.10 (audit S7): a client that only claims its re-sent copy failed (the server never re-sent one) isn't moved.
+	local liar = joinPlayer(63, "Client3")
+	net.OnServerEvent:Fire(liar, "*", "__tt/client", { g = generation, ok = false, e = "fake", resent = true })
+	task.wait(0.5)
+	check("client-fail: a claimed re-send the server never made moves no one", #teleportsOf("Client3") == 0 and table.find(kicked, "Client3") == nil and status().clients.moved == 1)
+	local failuresBefore = status().clients.failures
+	for _ = 1, 30 do
+		net.OnServerEvent:Fire(liar, "*", "__tt/client", { g = generation, ok = false, e = "spam" })
+	end
+	task.wait(0.2)
+	local counted = status().clients.failures - failuresBefore
+	check("client-fail: client reports are rate-limited per player", counted == Constants.CLIENT_REPORTS_PER_MINUTE - 1, counted)
 	local bounced = joinPlayer(62, "Client2", 3)
 	net.OnServerEvent:Fire(bounced, "*", "__tt/client", { g = generation, ok = false, retried = true })
 	net.OnServerEvent:Fire(bounced, "*", "__tt/client", { g = generation, ok = false, resent = true })
@@ -4968,6 +4980,10 @@ publish("TypeTorch/pin", deployMessage("P3", FIELDS.P3, { "sig" }))
 check("signed unpin goes back to the branch head", waitFor("unpin", function()
 	return running() == "bbbbbbb-222222" and status().experiment == nil
 end))
+-- 0.5.10 (audit S6): the signed pin replayed within PIN_MAX_AGE (after the unpin) is ignored.
+publish("TypeTorch/pin", deployMessage("P2", FIELDS.P2, { "sig" }))
+task.wait(0.5)
+check("a replayed signed pin is ignored (no re-pin after the unpin)", running() == "bbbbbbb-222222" and status().experiment == nil and said("pin message ignored: a replay"))
 
 -- Key rotation after a rekey hint: the rotated key is trusted, the main key revoked.
 Signing.MIN_INTERVAL.hint = 0

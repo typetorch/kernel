@@ -233,6 +233,27 @@ for index = 1, Constants.ERRORS_ITEMS_MAX + 10 do
 end
 info = Errors.info()
 check("at most ERRORS_ITEMS_MAX items wait; the rest dropped and counted", info.waiting == Constants.ERRORS_ITEMS_MAX and info.dropped.items == 10, `{info.waiting} {info.dropped.items}`)
+-- 0.5.10 (audit S7): client errors hold at most half of the kinds and of the items; the server's own still fit.
+reset()
+for index = 1, Constants.ERRORS_KINDS_MAX do
+	Errors.record("client", `client kind {index}`, nil, 1, { build = `forged-{index}` })
+end
+for index = 1, 20 do
+	Errors.record("server", `server kind {index}`, nil, 1, {})
+end
+info = Errors.info()
+local half = math.floor(Constants.ERRORS_KINDS_MAX / 2)
+check("client kinds: at most half of ERRORS_KINDS_MAX; server kinds still recorded", info.kinds == half + 20 and info.dropped.kinds == Constants.ERRORS_KINDS_MAX - half and info.seen.server == 20, `{info.kinds} {info.dropped.kinds}`)
+reset()
+for index = 1, Constants.ERRORS_ITEMS_MAX do
+	Errors.record("client", `client item kind {index % 6}`, nil, 1, {})
+	if index % 6 == 0 then
+		advance(60)
+	end
+end
+Errors.record("server", "a server error after the flood", nil, 1, {})
+info = Errors.info()
+check("client items: at most half of ERRORS_ITEMS_MAX wait; a server error still gets an item", info.waiting == math.floor(Constants.ERRORS_ITEMS_MAX / 2) + 1 and info.dropped.items == Constants.ERRORS_ITEMS_MAX - math.floor(Constants.ERRORS_ITEMS_MAX / 2), `{info.waiting} {info.dropped.items}`)
 reset()
 Errors.record("server", "big", nil, Constants.ERRORS_COUNT_MAX - 1, {})
 Errors.record("server", "big", nil, 5, {})

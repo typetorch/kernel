@@ -38,6 +38,12 @@ local deps = {
 	print = print,
 	-- 0.4.0: (kind, op) counts a request for the budget view (Budget.luau, through Registry.useBudget).
 	count = function(_kind, _op) end,
+	-- 0.5.10 (audit 2026-12-05, S1): true while the kernel's boot still waits for the key asset (bounded by
+	-- KEYS_BOOT_WAIT). A copy read meanwhile is judged once the keys are in, so a record signed only by a fallback key
+	-- that the key asset revokes isn't taken just because the DataStore answered first.
+	keysPending = function()
+		return false
+	end,
 }
 
 function Settings.configure(overrides)
@@ -48,7 +54,9 @@ end
 
 local FIELDS = { "defaultBranch", "channels", "access", "backend", "fleet", "analytics", "game" }
 
-local good = nil -- { seq, at, body (decoded), text (the body text), by = "sig" | "sigF", takenAt = os.time() }
+-- { seq, at, body (decoded), text (the body text), by = "sig" | "sigF", sig, sigF, takenAt = os.time(), unverified? }
+-- `unverified` (0.5.10): the keys changed since it was taken and it no longer verifies (Settings.recheck).
+local good = nil
 local info = {
 	state = "unknown", -- "unknown" (not read yet), "ok", "missing", "unsigned", "invalid", "error" (the read failed)
 	reads = 0,
@@ -127,7 +135,21 @@ local function checkBody(text: string): (any?, string?)
 	return body, nil
 end
 
--- One stored value: (copy?, state, why). copy = { seq, at, body, text, by } for a copy to take.
+-- The Signing module: the one the kernel passed, else the sibling (the same table the kernel initialized).
+local function signingModule()
+	local signing = deps.signing
+	if not signing then
+		local ok, module = pcall(function()
+			local sibling = script.Parent and script.Parent:FindFirstChild("Signing")
+			return if sibling then require(sibling) else nil
+		end)
+		signing = if ok and typeof(module) == "table" and typeof(module.verify) == "function" then module else nil
+		deps.signing = signing
+	end
+	return signing
+end
+
+-- One stored value: (copy?, state, why). copy = { seq, at, body, text, by, sig, sigF } for a copy to take.
 local function judge(value): (any?, string, string?)
 	if value == nil then
 		return nil, "missing", nil
@@ -145,24 +167,19 @@ local function judge(value): (any?, string, string?)
 		return nil, "invalid", `the body must be JSON text of at most {Constants.SETTINGS_BODY_MAX} bytes`
 	end
 	if good and value.seq <= good.seq then
-		if value.seq == good.seq and value.body == good.text then
+		local sameCopy = value.seq == good.seq and value.body == good.text
+		if sameCopy and not good.unverified then
 			return nil, "same", nil
 		end
-		return nil, "older", `seq {value.seq} is not newer than the copy held (seq {good.seq})`
+		-- 0.5.10: a copy held but no longer verifying is judged again (it may have been re-signed).
+		if not sameCopy then
+			return nil, "older", `seq {value.seq} is not newer than the copy held (seq {good.seq})`
+		end
 	end
 	if value.sig == nil and value.sigF == nil then
 		return nil, "unsigned", "unsigned (no sig, no sigF)"
 	end
-	local signing = deps.signing
-	if not signing then
-		-- The sibling Signing module: the same table the kernel initialized (Signing.init) before the first read.
-		local ok, module = pcall(function()
-			local sibling = script.Parent and script.Parent:FindFirstChild("Signing")
-			return if sibling then require(sibling) else nil
-		end)
-		signing = if ok and typeof(module) == "table" and typeof(module.verify) == "function" then module else nil
-		deps.signing = signing
-	end
+	local signing = signingModule()
 	if not signing then
 		return nil, "invalid", "no signing module"
 	end
@@ -178,7 +195,25 @@ local function judge(value): (any?, string, string?)
 	if not body then
 		return nil, "invalid", bodyWhy
 	end
-	return { seq = value.seq, at = value.at, body = body, text = value.body, by = by }, "ok", nil
+	return { seq = value.seq, at = value.at, body = body, text = value.body, by = by, sig = value.sig, sigF = value.sigF }, "ok", nil
+end
+
+-- 0.5.10 (audit S1): the copy held verified only by the fallback key (before the key asset loaded) and doesn't verify
+-- by the keys now, nor does the stored record: it is dropped (the defaults apply, as on a server that boots now). A
+-- copy a main key signed is kept (a key rotation re-signs the record within moments; status shows it unverified).
+local function dropUnverified(why: string)
+	if not (good and good.unverified and good.by == "sigF") then
+		return
+	end
+	local before = good
+	good = nil
+	info.state = "invalid"
+	info.dropped = true
+	note(`#{before.seq} verified only by the fallback key and not by the key asset's keys ({why}); dropped`)
+	deps.warn(`[TypeTorch] settings #{before.seq}: verified only by the fallback key before the key asset loaded, and the key asset's keys refuse it ({why}): dropped, the defaults apply`)
+	for _, listener in listeners do
+		task.spawn(listener, nil, before.body)
+	end
 end
 
 -- Reads the record now (one GetAsync) and takes a good copy. Yields. Returns whether a new copy was taken.
@@ -193,6 +228,10 @@ local function read(): boolean
 	local ok, value = pcall(function()
 		return DataStoreService:GetDataStore(Constants.DATASTORE):GetAsync(Constants.SETTINGS_KEY)
 	end)
+	-- 0.5.10 (audit S1): at boot, judge the copy once the key asset is in (bounded by the kernel's KEYS_BOOT_WAIT).
+	while deps.keysPending() do
+		task.wait()
+	end
 	reading = false
 	info.settled = true
 	if not ok then
@@ -217,7 +256,12 @@ local function read(): boolean
 			end
 			info.refused = { why = why, seq = if typeof(value) == "table" and wholeNumber(value.seq) then value.seq else nil, at = os.time() }
 			note(`{why}; kept #{good.seq}`)
-			warnOnce(`refused {state}`, `[TypeTorch] settings: {why}; keeping #{good.seq}`)
+			if good.unverified then
+				dropUnverified(why or state)
+			end
+			if good then
+				warnOnce(`refused {state}`, `[TypeTorch] settings: {why}; keeping #{good.seq}`)
+			end
 		else
 			info.state = state
 			if state ~= "missing" then
@@ -231,12 +275,37 @@ local function read(): boolean
 	good = copy
 	copy.takenAt = os.time()
 	info.state = "ok"
+	info.dropped = nil
 	info.error, info.errorAt, info.refused = nil, nil, nil
 	deps.print(`[TypeTorch] settings #{copy.seq} ({copy.at}, verified by {copy.by})`)
 	for _, listener in listeners do
 		task.spawn(listener, copy.body, before and before.body)
 	end
 	return true
+end
+
+-- 0.5.10 (audit S1): the keys changed (the key asset loaded or was rotated): re-check the copy held. One that no
+-- longer verifies is re-read at once; see dropUnverified for what happens when the stored record doesn't verify either.
+-- Doesn't yield.
+function Settings.recheck()
+	if not good then
+		return
+	end
+	local signing = signingModule()
+	local canonical = signing and signing.settingsCanonical(good.seq, good.at, good.text)
+	local verified = canonical ~= nil and signing.verify(canonical, good.sig, good.sigF) == true
+	if verified then
+		good.unverified = nil
+		return
+	end
+	good.unverified = true
+	deps.warn(`[TypeTorch] settings #{good.seq} no longer verifies with the current keys: re-reading the record`)
+	task.spawn(function()
+		while reading do
+			task.wait()
+		end
+		read()
+	end)
 end
 
 -- Starts the boot read (doesn't yield).
@@ -322,7 +391,10 @@ function Settings.field(name: string): (boolean, any)
 		return false, nil
 	end
 	if not good then
-		return info.state ~= "error", nil
+		-- 0.5.10 (audit S10): an unsigned or invalid record on a server that never held a good copy is not "no
+		-- settings": readers keep what they have (the fleet API keeps its boot reports) until a good copy or a missing
+		-- record says otherwise. A copy dropped by recheck (dropUnverified) does count as gone.
+		return info.state == "missing" or info.dropped == true, nil
 	end
 	return true, good.body[name]
 end
@@ -350,6 +422,7 @@ function Settings.status()
 		at = good and good.at,
 		age = age,
 		verifiedBy = good and good.by,
+		unverified = if good and good.unverified then true else nil, -- 0.5.10: the keys changed and it no longer verifies
 		fields = fields,
 		reads = info.reads,
 		error = info.error,
@@ -362,7 +435,7 @@ end
 function Settings._reset()
 	good = nil
 	info.state, info.reads, info.settled, info.known, info.readOk = "unknown", 0, false, false, false
-	info.error, info.errorAt, info.refused = nil, nil, nil
+	info.error, info.errorAt, info.refused, info.dropped = nil, nil, nil, nil
 	table.clear(listeners)
 	readAt = -math.huge
 	pingDue = false

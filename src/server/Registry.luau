@@ -253,7 +253,8 @@ local function isHead(value): boolean
 end
 
 -- 0.3: trust(branch, head) -> "trusted" (a signed prod head), "untrusted" (an unsigned head on a prod branch) or nil
--- (no opinion: dev branches). Installed by the kernel (Signing). A trusted head is never replaced by one that isn't,
+-- (no opinion: dev branches). Installed by the kernel (Signing). 0.5.10: with `listing` (a deployment entry to list), a
+-- signed entry of any channel counts as trusted (it is history, not something to run). A trusted head is never replaced by one that isn't,
 -- whatever its seq, so a forged high-seq head (game code can write these stores) can't push a signed one out.
 local trust: ((string, any) -> string?)? = nil
 
@@ -261,11 +262,11 @@ function Registry.setTrust(fn: (string, any) -> string?)
 	trust = fn
 end
 
-local function trustOf(branch: string?, head): string?
+local function trustOf(branch: string?, head, listing: boolean?): string?
 	if not trust or branch == nil or not isHead(head) then
 		return nil
 	end
-	local ok, verdict = pcall(trust, branch, head)
+	local ok, verdict = pcall(trust, branch, head, listing)
 	return if ok then verdict else nil
 end
 
@@ -580,6 +581,17 @@ end
 -- whose update wins (the head was new there) writes the DataStore `heads` copy AND the `deployments` list, so a deploy
 -- costs one durable write of each however many servers hear it. MemoryStore down: every server writes them itself.
 function Registry.saveHead(branch: string, head, deployments: { any }?)
+	if deployments then
+		-- 0.5.10 (audit S5): an unsigned entry of a prod branch is never listed (anything in the universe can publish a
+		-- deploy message; forged high-seq entries would push the real history out of the capped list).
+		local kept = {}
+		for _, entry in deployments do
+			if trustOf(if typeof(entry) == "table" and typeof(entry.branch) == "string" then entry.branch else branch, entry, true) ~= "untrusted" then
+				table.insert(kept, entry)
+			end
+		end
+		deployments = if #kept > 0 then kept else nil
+	end
 	if deployments then
 		Registry.recordDeployments(deployments, false) -- this server's copy now; the durable list below, winner only
 	end

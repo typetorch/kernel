@@ -870,7 +870,9 @@ function Fallback.onClientReport(player: Player, info)
 	if typeof(info) ~= "table" or info.ok == true or not current or info.g ~= current.name or player.Parent == nil then
 		return
 	end
-	if info.resent == true or resent[player] == info.g then
+	-- 0.5.10 (audit S7): only a copy this server re-sent counts (the client's own `resent` flag is untrusted: an exploiting
+	-- client would skip straight to the move, its alert, event and roll call).
+	if resent[player] == info.g then
 		moveClient(player, info.g) -- the re-sent copy failed too
 	elseif info.retried == true then
 		resendTo(player, current)

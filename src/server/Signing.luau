@@ -221,6 +221,8 @@ local hooks = {
 	-- loadKeys(assetId, knownVersion) -> (true, {publicKeys: string, revokedKeys: string, version: number?,
 	-- unchanged: boolean?}) or (false, error)
 	loadKeys = nil :: any,
+	-- 0.5.10: (reason) after the keys changed (the first load counts). Optional.
+	onKeysChanged = nil :: any,
 }
 
 function Signing.configure(overrides)
@@ -495,7 +497,12 @@ function Signing.refresh(reason: string): (boolean, boolean)
 		hooks.warn(`[TypeTorch] key asset {keyAssetId} has no PublicKeys attribute; keeping the {if loaded then "last good keys" else "fallback key"}`)
 		return true, false
 	end
-	return true, adopt(result, reason)
+	local changed = adopt(result, reason)
+	if changed and hooks.onKeysChanged then
+		-- 0.5.10 (audit S1): the settings copy held is re-checked against the new keys (Settings.recheck).
+		task.spawn(hooks.onKeysChanged, reason)
+	end
+	return true, changed
 end
 
 -- The kernel heard a rekey hint (TypeTorch/rekey). Remembered so a change right after it reads as a planned rotation.

@@ -244,6 +244,13 @@ do
 	local jsonText = serde.encode("json", { v = escaped })
 	local cleaned, n = RemoteDebug.scrub(jsonText, { escaped })
 	check("scrub: the JSON-escaped form of a secret goes too", n >= 1 and not string.find(cleaned, "0123456789abcdef", 1, true), cleaned)
+	-- 0.5.10 (audit S8): an encoder that escapes forward slashes (Roblox's JSONEncode writes "\/").
+	local slashSecret = "tok/en-0123456789abcdef"
+	local slashed, slashCount = RemoteDebug.scrub('{"v":"tok\\/en-0123456789abcdef"}', { slashSecret })
+	check("scrub: a secret written with escaped slashes goes too", slashCount >= 1 and not string.find(slashed, "0123456789abcdef", 1, true), slashed)
+	-- 0.5.10 (audit S9): a client's NaN or infinite log index is dropped, not a sort error.
+	local cleanOk, cleanedLogs = pcall(RemoteDebug.cleanLogs, { { i = 0 / 0, t = 1, text = "nan" }, { i = 1, t = 1, text = "one" }, { i = math.huge, t = 1, text = "inf" }, { i = 2, t = 0 / 0, text = "nan t" }, { i = 3, t = 2, text = "three" } })
+	check("cleanLogs: NaN and infinite numbers are dropped (no sort error)", cleanOk and typeof(cleanedLogs) == "table" and #cleanedLogs == 2, if cleanOk then #cleanedLogs else cleanedLogs)
 	local _, none = RemoteDebug.scrub("short abc", { "abc", "1234567" })
 	check("scrub: secrets under 8 characters are not looked for", none == 0)
 end
