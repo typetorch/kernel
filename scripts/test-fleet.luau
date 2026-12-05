@@ -30,6 +30,7 @@ local Constants = luau.load(fs.readFile("src/shared/Constants.luau"), { debugNam
 local http = {
 	RequestAsync = function(_, request)
 		table.insert(requests, { at = clock, path = string.sub(request.Url, #"https://fleet.example.test" + 1), url = request.Url, auth = request.Headers.Authorization, body = request.Body })
+		local answer = if type(answer) == "function" then answer(request) else answer
 		if answer == "netfail" then
 			error("HttpError: NetFail", 0)
 		elseif answer == "dns" then
@@ -247,7 +248,7 @@ Fleet.refreshSettings()
 info = Fleet.info()
 local target = Fleet.target()
 check("backend { url, key }: taken, source backend, the trailing slash dropped", info.enabled and info.source == "backend" and target and target.url == "https://backend.example.test" and target.token == BACKEND_KEY and target.host == "backend.example.test")
-check("a new host is said once (no key)", said("backend: backend.example.test (settings.backend)") == 1 and said(BACKEND_KEY) == 0)
+check("a new host is said once (no key)", said("backend: backend.example.test (settings.backend, inline key)") == 1 and said(BACKEND_KEY) == 0)
 local mark = #requests
 Fleet.heartbeat()
 advance(1)
@@ -322,6 +323,104 @@ Fleet.configure({
 })
 Fleet.refreshSettings()
 check("a non-https backend is refused (no target)", Fleet.info().settings == "invalid" and Fleet.target() == nil and said("settings.backend) ignored") == 1)
+
+-- Secrets store: the settings' `secrets` map names a Secrets Store entry for the key. A Secret is a userdata whose value
+-- Luau never sees; here a table stands in for it (AddPrefix returns a marker), and requests must carry it as-is.
+do
+	local SECRET_VALUE = "secret-store-value-0123456789"
+	local lookups = {}
+	local present: { [string]: boolean } = { typetorch_backend_key = true }
+	local fakeSecret
+	fakeSecret = function(name: string, prefix: string?)
+		return { name = name, prefix = prefix or "", AddPrefix = function(self, more)
+			return fakeSecret(self.name, more .. self.prefix)
+		end }
+	end
+	Fleet.configure({ getSecret = function(name)
+		table.insert(lookups, name)
+		if present[name] then
+			return fakeSecret(name)
+		end
+		error("Can't find secret with given key", 0)
+	end })
+	local function use(value, name)
+		Fleet.configure({ readSettings = function()
+			return true, value, "backend", name
+		end })
+		Fleet.refreshSettings()
+	end
+	answer = "ok"
+	advance(40)
+	local before = #output
+	-- 1. Named and present, an inline key too: the Secret wins; the inline key is kept for scrubbing only.
+	use({ url = "https://backend.example.test", key = BACKEND_KEY }, "typetorch_backend_key")
+	local t = Fleet.target()
+	check("secret: a named, present secret is preferred over the inline key", t ~= nil and t.via == "secret" and typeof(t.auth) == "table" and t.auth.name == "typetorch_backend_key" and t.auth.prefix == "Bearer " and t.token == BACKEND_KEY)
+	check("secret: info says where the key came from (never the value)", Fleet.info().keyFrom == "secret" and Fleet.info().keySecret == "typetorch_backend_key")
+	check("secret: switching to it is said once, by name", said("secret typetorch_backend_key") == 1)
+	local mark = #requests
+	Fleet.heartbeat()
+	advance(1)
+	local beat = requests[mark + 1]
+	check("secret: the heartbeat's Authorization is the Secret object itself (not a string)", beat ~= nil and typeof(beat.auth) == "table" and beat.auth.prefix == "Bearer ")
+	-- 1b. The backend refuses the Secret (a value mistyped in Creator Hub) while the inline key is there: the inline key
+	-- at once, one warning naming the secret, and it stays inline on the next settings read.
+	-- The backend takes the inline key only (the Secret's value is wrong).
+	answer = function(request)
+		return if request.Headers.Authorization == "Bearer " .. BACKEND_KEY then "ok" else 401
+	end
+	mark = #requests
+	advance(100)
+	t = Fleet.target()
+	check("secret: a 401 on the Secret switches to the inline key", t ~= nil and t.via == "inline" and t.auth == "Bearer " .. BACKEND_KEY, t and t.via)
+	check("secret: the switch is warned about, naming the secret", said("refused the key from secret typetorch_backend_key") == 1)
+	Fleet.refreshSettings()
+	check("secret: a refused secret isn't taken again on the next read", Fleet.target().via == "inline")
+	local first, inlineAfter = requests[mark + 1], 0
+	for index = mark + 2, #requests do
+		if requests[index].auth == "Bearer " .. BACKEND_KEY then
+			inlineAfter += 1
+		end
+	end
+	check("secret: the Secret went first; later requests (within 100 s: no 300 s hold) use the inline key", first ~= nil and typeof(first.auth) == "table" and inlineAfter >= 1 and inlineAfter == #requests - mark - 1 and Fleet.info().retryIn == nil, inlineAfter)
+	advance(40)
+	local before401 = #requests
+	Fleet.heartbeat()
+	advance(2)
+	local retried = requests[#requests]
+	check("secret: the next heartbeat goes with the inline key and is accepted", #requests == before401 + 1 and retried.auth == "Bearer " .. BACKEND_KEY and Fleet.info().failures == 0, #requests - before401)
+	answer = "ok"
+	-- 2. Named, present, no inline key at all (the CLI stopped writing it): still enabled.
+	use({ url = "https://backend.example.test" }, "typetorch_backend_key")
+	t = Fleet.target()
+	check("secret: no inline key needed when the secret is there", Fleet.info().settings == "ok" and t ~= nil and t.token == nil and t.via == "secret")
+	-- 3. Named but missing from the store, inline key present: the inline key, one warning naming the secret.
+	use({ url = "https://backend.example.test", key = BACKEND_KEY }, "missing_key")
+	t = Fleet.target()
+	check("secret: a missing secret falls back to the inline key", t ~= nil and t.via == "inline" and t.auth == "Bearer " .. BACKEND_KEY)
+	check("secret: the fallback is warned about once, by name", said('the secret "missing_key" isn\'t usable') == 1)
+	-- 4. An invalid name: never looked up, the inline key is used.
+	local looked = #lookups
+	use({ url = "https://backend.example.test", key = BACKEND_KEY }, "9 bad name")
+	check("secret: an invalid name is never looked up; inline used", #lookups == looked and Fleet.target() ~= nil and Fleet.target().via == "inline")
+	-- 5. Named, missing, no inline key: invalid (nothing sent), with a reason naming the secret.
+	use({ url = "https://backend.example.test" }, "missing_key")
+	check("secret: no usable secret and no inline key: invalid, no target", Fleet.info().settings == "invalid" and Fleet.target() == nil and string.find(Fleet.info().settingsError or "", "missing_key", 1, true) ~= nil)
+	-- 6. No name (an old record): inline exactly as before.
+	use({ url = "https://backend.example.test", key = BACKEND_KEY }, nil)
+	t = Fleet.target()
+	check("secret: no secrets map: the inline key as before", t ~= nil and t.via == "inline" and t.auth == "Bearer " .. BACKEND_KEY and Fleet.info().keyFrom == "inline")
+	local leaked = false
+	for index = before + 1, #output do
+		if string.find(output[index], BACKEND_KEY, 1, true) or string.find(output[index], SECRET_VALUE, 1, true) then
+			leaked = true
+		end
+	end
+	check("secret: no key value in any line", not leaked)
+	Fleet.configure({ getSecret = function()
+		return nil, "no secrets store"
+	end })
+end
 
 -- 0.5.8: `region` (game.ServerRegion): only a trimmed uppercase 3-letter code, read in a pcall, re-read until valid.
 do
