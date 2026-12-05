@@ -87,7 +87,7 @@ do
 		Fallback = require(module)
 	else
 		warn("[TypeTorch] TypeTorchKernel.Fallback is missing (map src/server/Fallback.luau in the place project): no hold, peers, backup or moves on this server")
-		Fallback = setmetatable({}, {
+		Fallback = setmetatable({ missing = true }, {
 			__index = function()
 				return function() end
 			end,
@@ -127,6 +127,9 @@ end)
 local privateRecords = { noKeyWarned = false }
 do
 	local secrets = ServerStorage:FindFirstChild("TypeTorchKernelSecrets")
+	-- Captured now: game code can require Signing and replace its fields later, so the closures below never look a
+	-- function up on the module table (the same for Registry's two functions, captured right after its require).
+	local privateMac, checkPrivateRecord = Signing.privateMac, Signing.checkPrivateRecord
 	local key, state = Signing.parsePrivateKey(if secrets then secrets:GetAttribute("PrivateRecordKey") else nil)
 	if secrets then
 		pcall(function()
@@ -135,10 +138,10 @@ do
 	end
 	privateRecords.state = state
 	privateRecords.mac = function(id, branch, pin, code)
-		return Signing.privateMac(key, id, branch, pin, code)
+		return privateMac(key, id, branch, pin, code)
 	end
 	privateRecords.check = function(record, id)
-		return Signing.checkPrivateRecord(key, state, record, id)
+		return checkPrivateRecord(key, state, record, id)
 	end
 	if state == "malformed" then
 		warn("[TypeTorch] ServerStorage.TypeTorchKernelSecrets.PrivateRecordKey is not 64 hex digits: reserved servers boot the default branch until `typetorch kernel deploy` bakes a good one")
@@ -152,6 +155,9 @@ KERNEL_HASH = if typeof(KERNEL_HASH) == "string" and KERNEL_HASH ~= "" then KERN
 local Access = require(script.Parent.Access)
 local Api = require(script.Parent.Api)
 local Registry = require(script.Parent.Registry)
+-- Audit S2.1: the private record writer and reader, captured before any payload runs (game code can replace module
+-- fields; a replaced setPrivateBranch would be handed privateRecords.mac).
+privateRecords.write, privateRecords.read = Registry.setPrivateBranch, Registry.privateOverride
 local Transport = require(script.Parent.Transport)
 
 -- 0.3.2: Fleet.luau is a new file. A place project that lists the kernel's files one by one and doesn't map it yet (an
@@ -1911,13 +1917,13 @@ local function startPrivateRead()
 		return
 	end
 	task.spawn(function()
-		local override, readError = Registry.privateOverride(game.PrivateServerId, privateRecords.check)
+		local override, readError = privateRecords.read(game.PrivateServerId, privateRecords.check)
 		for _, delay in Constants.PRIVATE_READ_RETRY_DELAYS do
 			if not readError then
 				break
 			end
 			task.wait(delay)
-			override, readError = Registry.privateOverride(game.PrivateServerId, privateRecords.check)
+			override, readError = privateRecords.read(game.PrivateServerId, privateRecords.check)
 		end
 		privateBoot.override, privateBoot.err, privateBoot.done = override, readError, true
 		if privateBoot.late then
@@ -2759,7 +2765,7 @@ local function reload(player: Player?)
 	local kind = serverType()
 	if storedPin and (kind == "private" or kind == "reserved") then
 		-- Back to the branch head for good: drop the stored pin (keeps the branch).
-		if Registry.setPrivateBranch(game.PrivateServerId, myBranch, if player then player.UserId else 0, nil, nil, privateRecords.mac) then
+		if privateRecords.write(game.PrivateServerId, myBranch, if player then player.UserId else 0, nil, nil, privateRecords.mac) then
 			storedPin = false
 		end
 	end
@@ -2922,7 +2928,7 @@ local function pinArtifact(player: Player?, assetId: number, options)
 		pin.pinned = nil
 		pin.deployedAt = nil
 		pin.headSeq = seq
-		local saved, err = Registry.setPrivateBranch(game.PrivateServerId, myBranch, if player then player.UserId else 0, pin, nil, privateRecords.mac)
+		local saved, err = privateRecords.write(game.PrivateServerId, myBranch, if player then player.UserId else 0, pin, nil, privateRecords.mac)
 		if not saved then
 			return { ok = false, error = `could not save the pin: {err}` }
 		end
@@ -3019,7 +3025,7 @@ local function switchBranch(player: Player?, branch: string)
 		return { ok = false, error = `no {if requiresSignatures(branch) then "signed " else ""}artifact on branch {branch}` }
 	end
 	if kind ~= "studio" then
-		local saved, err = Registry.setPrivateBranch(game.PrivateServerId, branch, if player then player.UserId else 0, nil, nil, privateRecords.mac)
+		local saved, err = privateRecords.write(game.PrivateServerId, branch, if player then player.UserId else 0, nil, nil, privateRecords.mac)
 		if not saved then
 			return { ok = false, error = `could not save the branch: {err}` }
 		end
@@ -3269,7 +3275,7 @@ local function newServer(player: Player, branch: string, assetId: number?)
 	end
 	-- 0.3.2: the access code goes in the record too (server-only), so the new server can give it in its fleet status
 	-- (`k`) and Manage > Servers can join it.
-	local saved, err = Registry.setPrivateBranch(privateServerId, branch, player.UserId, pin, code, privateRecords.mac)
+	local saved, err = privateRecords.write(privateServerId, branch, player.UserId, pin, code, privateRecords.mac)
 	if not saved then
 		return { ok = false, error = `could not save the branch: {err}` }
 	end
@@ -3720,7 +3726,7 @@ Api.init({
 					by = options.by
 				end
 			end
-			local saved, err = Registry.setPrivateBranch(privateServerId, branch, by, pin, code, privateRecords.mac)
+			local saved, err = privateRecords.write(privateServerId, branch, by, pin, code, privateRecords.mac)
 			if not saved then
 				-- Without the record the server would boot the default branch: don't hand out the code.
 				return { ok = false, error = `could not save the branch: {err}`, branch = branch }
@@ -4449,6 +4455,10 @@ local function bootSignedOnce()
 	if cut then
 		return
 	end
+	-- Audit S3: the fail-safe is Fallback's last step; without Fallback.luau (no peers, no backup) it runs here.
+	if Fallback.missing and Fallback.blindNow and Fallback.blindNow() then
+		return
+	end
 	warn(`[TypeTorch] branch {myBranch}: nothing loaded (no verified or bootstrap head){if err then ` (registry: {err})` else ""}; signed peers and the backup next, an unverified stored head only after both, and waiting for a signed deploy`)
 	fleetAlert("critical", "no_trusted_head", `branch {myBranch}: nothing loaded (no verified or bootstrap head)`, nil)
 end
@@ -4487,6 +4497,42 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 		}
 	end
 
+	-- Audit S3: the boot fail-safe, Fallback's last step (after peers and the backup): a prod server that never ran a
+	-- generation boots an UNVERIFIED stored head of its branch (newest first) rather than stay empty. Critical alert
+	-- booted_unverified. Returns whether one runs.
+	local function tryBlind(): boolean
+		if localMode or closing or current or lastGeneration ~= nil or not myBranch or not requiresSignatures(myBranch) then
+			return current ~= nil
+		end
+		for _, candidate in Registry.bootCandidates(myBranch) do
+			if closing or current then
+				return current ~= nil
+			end
+			if typeof(candidate.assetId) == "number" and not trustedProd(myBranch, candidate) and not failedHere[candidate.assetId] then
+				while busy or restoring do
+					task.wait(0.1)
+				end
+				if current or lastGeneration ~= nil then
+					return current ~= nil
+				end
+				local head = admit(table.clone(candidate), "blind")
+				local report = swapTo(head, "boot")
+				if report.ok then
+					warn(
+						`[TypeTorch] BOOT FAIL-SAFE: no verified head, signed peer or backup for {myBranch} loaded, so this server booted the UNVERIFIED stored head {head.artifactId or `asset-{head.assetId}`} (seq {tostring(head.seq)}). Updates still need signatures; the next signed deploy replaces it.`
+					)
+					Registry.logEvent({ action = "booted_unverified", branch = myBranch, assetId = head.assetId, artifactId = head.artifactId, seq = head.seq, job = game.JobId })
+					fleetAlert("critical", "booted_unverified", `no verified head, signed peer or backup for {myBranch} loaded; booted the unverified stored head {head.artifactId or head.assetId}`, head)
+					return true
+				end
+			end
+		end
+		return false
+	end
+	-- A place project without Fallback.luau (the kernel stubs it): the boot runs the fail-safe itself (bootSignedOnce).
+	if Fallback.missing then
+		Fallback.blindNow = tryBlind
+	end
 	Fallback.configure({
 		-- 0.4.0: the roll call's MessagingService requests count for the budget view.
 		count = function(kind: string, op: string)
@@ -4522,38 +4568,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 		admitBackup = function(head)
 			return admit(head, "backup")
 		end,
-		-- Audit S3: the boot fail-safe, Fallback's last step (after peers and the backup): a prod server that never ran a
-		-- generation boots an UNVERIFIED stored head of its branch (newest first) rather than stay empty. Critical alert
-		-- booted_unverified. Returns whether one runs.
-		tryBlind = function(): boolean
-			if localMode or closing or current or lastGeneration ~= nil or not myBranch or not requiresSignatures(myBranch) then
-				return current ~= nil
-			end
-			for _, candidate in Registry.bootCandidates(myBranch) do
-				if closing or current then
-					return current ~= nil
-				end
-				if typeof(candidate.assetId) == "number" and not trustedProd(myBranch, candidate) and not failedHere[candidate.assetId] then
-					while busy or restoring do
-						task.wait(0.1)
-					end
-					if current or lastGeneration ~= nil then
-						return current ~= nil
-					end
-					local head = admit(table.clone(candidate), "blind")
-					local report = swapTo(head, "boot")
-					if report.ok then
-						warn(
-							`[TypeTorch] BOOT FAIL-SAFE: no verified head, signed peer or backup for {myBranch} loaded, so this server booted the UNVERIFIED stored head {head.artifactId or `asset-{head.assetId}`} (seq {tostring(head.seq)}). Updates still need signatures; the next signed deploy replaces it.`
-						)
-						Registry.logEvent({ action = "booted_unverified", branch = myBranch, assetId = head.assetId, artifactId = head.artifactId, seq = head.seq, job = game.JobId })
-						fleetAlert("critical", "booted_unverified", `no verified head, signed peer or backup for {myBranch} loaded; booted the unverified stored head {head.artifactId or head.assetId}`, head)
-						return true
-					end
-				end
-			end
-			return false
-		end,
+		tryBlind = tryBlind, -- audit S3: see above
 		-- 4. On prod servers a peer's build runs only when this kernel trusts it: a valid signature by the strict rule, a
 		-- deployment entry of this branch for the same asset that verifies, or the BootstrapHeads match. Peers can never
 		-- make a prod server trust an unsigned build. Dev servers take it like a deploy message (same trust).
@@ -4673,7 +4688,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			if not ok then
 				return nil, tostring(code)
 			end
-			Registry.setPrivateBranch(privateServerId, myBranch, 0, nil, code, privateRecords.mac)
+			privateRecords.write(privateServerId, myBranch, 0, nil, code, privateRecords.mac)
 			return code
 		end,
 		ownAccessCode = function()
@@ -4870,7 +4885,7 @@ applyLatePrivate = function(override)
 end
 
 local function retryPrivateRead()
-	local override, readError = Registry.privateOverride(game.PrivateServerId, privateRecords.check)
+	local override, readError = privateRecords.read(game.PrivateServerId, privateRecords.check)
 	if readError then
 		return
 	end

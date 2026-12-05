@@ -34,7 +34,7 @@
 -- sends its alert with d.bundle, then the bundle with that id (players, a client's logs over __tt/rdlogs, a left
 -- player's error lines, the server log, the deploy state, no key); /tt bundle sends one; a close after the failure sends
 -- a closing bundle, and (in a child process, `--bundle-clean`) a clean close sends none.
--- 0.5.10 (audit S3): `--blind-peer`, `--blind-backup`, `--blind-backup-fail` (the boot fail-safe runs only after signed
+-- 0.5.10 (audit S3): `--blind-peer`, `--blind-backup`, `--blind-backup-fail`, `--blind-nofallback` (the boot fail-safe runs only after signed
 -- peers and the backup); (audit S2.1): `--private-mac`, `--private-nomac`, `--private-badmac`, `--private-nokey` (a
 -- reserved server follows private/<id> only when its mac verifies with the baked PrivateRecordKey). See MODES38.
 -- Every mode also checks that no swap ran on a thread its own stopped generation owned.
@@ -1180,6 +1180,8 @@ local MODES38 = {
 	blindPeer = table.find(process.args, "--blind-peer") ~= nil,
 	blindBackup = table.find(process.args, "--blind-backup") ~= nil,
 	blindBackupFail = table.find(process.args, "--blind-backup-fail") ~= nil,
+	-- `--blind-nofallback`: a place project without Fallback.luau (the kernel stubs it): the boot runs the fail-safe.
+	blindNoFallback = table.find(process.args, "--blind-nofallback") ~= nil,
 	-- Audit S2.1: reserved servers and private/<id> MACs (PrivateRecordKey on ServerStorage.TypeTorchKernelSecrets).
 	-- `--private-mac` (a valid mac: the stored dev branch runs; the key folder is gone; records the kernel writes carry a
 	-- mac an independent HMAC accepts), `--private-nomac` (no mac: the default branch, refused and alerted),
@@ -1190,7 +1192,7 @@ local MODES38 = {
 	privateBadmac = table.find(process.args, "--private-badmac") ~= nil,
 	privateNokey = table.find(process.args, "--private-nokey") ~= nil,
 }
-MODES38.blindAny = MODES38.blindPeer or MODES38.blindBackup or MODES38.blindBackupFail
+MODES38.blindAny = MODES38.blindPeer or MODES38.blindBackup or MODES38.blindBackupFail or MODES38.blindNoFallback
 MODES38.privateAny = MODES38.privateMac or MODES38.privateNomac or MODES38.privateBadmac or MODES38.privateNokey
 -- The test key (public, never use) and an independent HMAC-SHA256 (Lune's) over the kernel's canonical string.
 MODES38.privateKeyHex = "4f1c0e2d3b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0"
@@ -1562,7 +1564,7 @@ local function joinPlayer(userId: number, name: string, bounce: number?, fire: b
 	return instance
 end
 
-if FALLBACK_FLEET then
+if FALLBACK_FLEET or MODES38.privateNomac then
 	dataStore.data.settings = deepCopy(SMOKE.settings.fleet) -- 0.3.8: was ConfigService TypeTorchFleet
 end
 if HOLD_OPTOUT_MODE then
@@ -1935,6 +1937,9 @@ end
 if HEALTH_MISSING_MODE then
 	kernelFolder.Health.Parent = nil -- an older place project that lists the kernel's files one by one
 end
+if MODES38.blindNoFallback then
+	kernelFolder.Fallback.Parent = nil -- an older place project that lists the kernel's files one by one
+end
 if MODES38.messagingMissing then
 	kernelFolder.Messaging.Parent = nil -- an older place project that lists the kernel's files one by one
 end
@@ -2111,7 +2116,7 @@ local function finish()
 	check(`no unexpected errors on kernel threads{if #unexpected > 0 then ": " .. unexpected[1] else ""}`, #unexpected == 0)
 	check(`no swap ran on a thread its own stopped generation owned (busy-flag hazard){if #hazards > 0 then ": " .. hazards[1] else ""}`, #hazards == 0)
 	check("the kernel never used a MemoryStore sorted map (0.3.2: fleet status and reports are API only)", #sortedMapRequests == 0)
-	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean then
+	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac then
 		check("no HTTP request without settings.fleet", #httpRequests == 0)
 	end
 	local leaked = false
@@ -2137,7 +2142,7 @@ local function finish()
 			end
 		end
 	end
-	local mode = if MODES38.blindPeer then "--blind-peer" elseif MODES38.blindBackup then "--blind-backup" elseif MODES38.blindBackupFail then "--blind-backup-fail" elseif MODES38.privateMac then "--private-mac" elseif MODES38.privateNomac then "--private-nomac" elseif MODES38.privateBadmac then "--private-badmac" elseif MODES38.privateNokey then "--private-nokey" elseif MODES38.bundleClean then "--bundle-clean" elseif MODES38.bundle then "--bundle" elseif MODES38.remoteDebug then "--remote-debug" elseif MODES38.errors then "--errors" elseif MODES38.perf then "--perf" elseif MODES38.adopt then "--adopt" elseif MODES38.rollbackPrev then "--rollback-prev" elseif MODES38.detached then "--detached" elseif MODES38.settings then "--settings" elseif MODES38.settingsMissing then "--settings-missing" elseif MODES38.messaging then "--messaging" elseif MODES38.messagingStudio then "--messaging-studio" elseif MODES38.messagingMissing then "--messaging-missing" elseif MODES38.clientBoot then "--client-boot" elseif MODES38.clientOwn then "--client-own" elseif FALLBACK_MODE then "--fallback" elseif DEV_MODE then "--dev" elseif VIP_MODE then "--vip" elseif BOOTSTRAP_ONLY_MODE then "--bootstrap-only" elseif BOOTSTRAP_MODE then "--bootstrap" elseif BLIND_MODE then "--blind" elseif EMPTY_MODE then "--empty" elseif STUDIO_MODE then "--studio-local" elseif HEALTH_MODE then "--health" elseif HEALTH_PROD_MODE then "--health-prod" elseif LKG_BOOT_MODE then "--lkg-boot" elseif CLIENT_MODE then "--client" elseif FLEET_MODE then "--fleet" elseif SWITCH_MODE then "--switch" elseif DURABLE_MODE then "--durable" elseif HOLD_MODE then "--hold" elseif HOLD_OPTOUT_MODE then "--hold-optout" elseif PEERS_MODE then "--peers" elseif PEERS_UNTRUSTED_MODE then "--peers-untrusted" elseif BACKUP_MODE then "--backup" elseif RECOVER_MODE then "--recover" elseif TELEPORT_MODE then "--teleport" elseif BOUNCE_MODE then "--bounce" elseif MIDSWAP_MODE then "--mid-swap" elseif CLIENT_FAIL_MODE then "--client-fail" elseif KERNEL_CRASH_MODE then "--kernel-crash" elseif HEADS_CAP_MODE then "--heads-cap" elseif ACCESS_MODE then "--access" elseif HEALTH_CONFIG_MODE then "--health-config" elseif HEALTH_MISSING_MODE then "--health-missing" elseif BOOT_SCENARIO then `--boot-scenario {BOOT_SCENARIO}` else "public server"
+	local mode = if MODES38.blindNoFallback then "--blind-nofallback" elseif MODES38.blindPeer then "--blind-peer" elseif MODES38.blindBackup then "--blind-backup" elseif MODES38.blindBackupFail then "--blind-backup-fail" elseif MODES38.privateMac then "--private-mac" elseif MODES38.privateNomac then "--private-nomac" elseif MODES38.privateBadmac then "--private-badmac" elseif MODES38.privateNokey then "--private-nokey" elseif MODES38.bundleClean then "--bundle-clean" elseif MODES38.bundle then "--bundle" elseif MODES38.remoteDebug then "--remote-debug" elseif MODES38.errors then "--errors" elseif MODES38.perf then "--perf" elseif MODES38.adopt then "--adopt" elseif MODES38.rollbackPrev then "--rollback-prev" elseif MODES38.detached then "--detached" elseif MODES38.settings then "--settings" elseif MODES38.settingsMissing then "--settings-missing" elseif MODES38.messaging then "--messaging" elseif MODES38.messagingStudio then "--messaging-studio" elseif MODES38.messagingMissing then "--messaging-missing" elseif MODES38.clientBoot then "--client-boot" elseif MODES38.clientOwn then "--client-own" elseif FALLBACK_MODE then "--fallback" elseif DEV_MODE then "--dev" elseif VIP_MODE then "--vip" elseif BOOTSTRAP_ONLY_MODE then "--bootstrap-only" elseif BOOTSTRAP_MODE then "--bootstrap" elseif BLIND_MODE then "--blind" elseif EMPTY_MODE then "--empty" elseif STUDIO_MODE then "--studio-local" elseif HEALTH_MODE then "--health" elseif HEALTH_PROD_MODE then "--health-prod" elseif LKG_BOOT_MODE then "--lkg-boot" elseif CLIENT_MODE then "--client" elseif FLEET_MODE then "--fleet" elseif SWITCH_MODE then "--switch" elseif DURABLE_MODE then "--durable" elseif HOLD_MODE then "--hold" elseif HOLD_OPTOUT_MODE then "--hold-optout" elseif PEERS_MODE then "--peers" elseif PEERS_UNTRUSTED_MODE then "--peers-untrusted" elseif BACKUP_MODE then "--backup" elseif RECOVER_MODE then "--recover" elseif TELEPORT_MODE then "--teleport" elseif BOUNCE_MODE then "--bounce" elseif MIDSWAP_MODE then "--mid-swap" elseif CLIENT_FAIL_MODE then "--client-fail" elseif KERNEL_CRASH_MODE then "--kernel-crash" elseif HEADS_CAP_MODE then "--heads-cap" elseif ACCESS_MODE then "--access" elseif HEALTH_CONFIG_MODE then "--health-config" elseif HEALTH_MISSING_MODE then "--health-missing" elseif BOOT_SCENARIO then `--boot-scenario {BOOT_SCENARIO}` else "public server"
 	print(`{passes} passed, {failures} failed ({mode})`)
 	process.exit(if failures == 0 then 0 else 1)
 end
@@ -2671,6 +2676,12 @@ if MODES38.blindBackupFail then
 	check("blind-backup-fail: order = roll call, then the backup, then the blind head", asked ~= nil and backupTried ~= nil and blind ~= nil and asked < backupTried and backupTried < blind)
 	finish()
 end
+if MODES38.blindNoFallback then
+	check("blind-nofallback: without Fallback.luau the boot itself runs the unverified head", waitFor("blind", function()
+		return running() == "aaaaaaa-111111"
+	end, 8) and status().unverified == true and hasEvent("booted_unverified", "assetId", 1001) and said("Fallback is missing"))
+	finish()
+end
 if MODES38.privateAny then
 	local function prodRefused(label: string)
 		check(`{label}: the reserved server boots the default branch (signed prod)`, waitFor("boot", function()
@@ -2709,6 +2720,41 @@ if MODES38.privateAny then
 		local moved = SMOKE.kernel:reserveServer({ keepPin = true, by = 1 })
 		local target = moved.ok and dataStore.data[`private/{moved.privateServerId}`]
 		check("private-mac: reserveServer { keepPin, by } carries the pin and setBy, mac'd", target and moved.pinned == true and target.setBy == 1 and target.pin ~= nil and target.pin.assetId == 1004 and target.mac == MODES38.privateMacOf(MODES38.privateKeyHex, moved.privateServerId, "dev", moved.accessCode, Signing.encodeValue(target.pin)))
+		-- Game code can require the kernel's modules and replace their fields: the kernel captured what it calls at boot,
+		-- so replacements are never handed the mac closure or the key.
+		local Registry = requireInstance(kernelFolder.Registry)
+		local stolen = {}
+		local saved = { Registry.setPrivateBranch, Registry.privateOverride, Signing.hmacSha256, Signing.privateMac, Signing.privateCanonical, Signing.checkPrivateRecord }
+		Registry.setPrivateBranch = function(...)
+			table.insert(stolen, "setPrivateBranch")
+			return saved[1](...)
+		end
+		Registry.privateOverride = function(...)
+			table.insert(stolen, "privateOverride")
+			return saved[2](...)
+		end
+		Signing.hmacSha256 = function(...)
+			table.insert(stolen, "hmacSha256")
+			return saved[3](...)
+		end
+		Signing.privateMac = function(...)
+			table.insert(stolen, "privateMac")
+			return saved[4](...)
+		end
+		Signing.privateCanonical = function(...)
+			table.insert(stolen, "privateCanonical")
+			return saved[5](...)
+		end
+		Signing.checkPrivateRecord = function(...)
+			table.insert(stolen, "checkPrivateRecord")
+			return saved[6](...)
+		end
+		task.wait(0.4) -- (no limit hit: the earlier reserves were a while ago in sim time; RESERVE_PER_MINUTE is 20)
+		local tampered = SMOKE.kernel:reserveServer()
+		local tamperedRecord = tampered.ok and dataStore.data[`private/{tampered.privateServerId}`]
+		check(`private-mac: replaced module fields are never called by the kernel{if #stolen > 0 then ": " .. table.concat(stolen, ", ") else ""}`, #stolen == 0 and tamperedRecord and tamperedRecord.mac == MODES38.privateMacOf(MODES38.privateKeyHex, tampered.privateServerId, "dev", tampered.accessCode))
+		Registry.setPrivateBranch, Registry.privateOverride = saved[1], saved[2]
+		Signing.hmacSha256, Signing.privateMac, Signing.privateCanonical, Signing.checkPrivateRecord = saved[3], saved[4], saved[5], saved[6]
 		local keyLeaked = false
 		for _, line in output do
 			keyLeaked = keyLeaked or string.find(line.text, MODES38.privateKeyHex, 1, true) ~= nil
@@ -2717,6 +2763,15 @@ if MODES38.privateAny then
 	elseif MODES38.privateNomac then
 		prodRefused("private-nomac")
 		check("private-nomac: warned that the record has no mac", said("the record has no mac"))
+		-- The alert is raised during the branch choice, before the settings (fleet URL) are read: Fleet holds it until then.
+		check("private-nomac: fleet alert private_record_refused (warning) reaches the fleet API", waitFor("alert", function()
+			for _, request in httpRequests do
+				if request.body and request.body.code == "private_record_refused" and request.body.level == "warning" and string.find(request.url, "/v1/fleet/alert", 1, true) then
+					return true
+				end
+			end
+			return false
+		end, 5))
 	elseif MODES38.privateBadmac then
 		prodRefused("private-badmac")
 		check("private-badmac: warned, and the forged pin never ran", said("mac doesn't verify") and said("ignores its pin") and (assets[1003].loads or 0) == 0)

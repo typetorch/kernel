@@ -756,12 +756,13 @@ end
 -- round trip a DataStore applies, so the reader sees exactly what the writer MACed.
 
 local PRIVATE_TAG = "ttpriv1"
-Signing.PRIVATE_MAC_VERSION = 1
+local PRIVATE_MAC_VERSION = 1
+Signing.PRIVATE_MAC_VERSION = PRIVATE_MAC_VERSION
 -- The key is never module state here: game code on the server can require this ModuleScript, so whoever holds the key
 -- (the kernel script, in a local) passes it in. These functions never print, log or return it.
 
 -- HMAC-SHA256 (RFC 2104) on the vendored SHA256. Returns the 32-byte digest.
-function Signing.hmacSha256(key: buffer, message: string): buffer
+local function hmacSha256(key: buffer, message: string): buffer
 	local block = 64
 	local k = key
 	if buffer.len(k) > block then
@@ -792,7 +793,7 @@ end
 Signing.toHex = toHex
 
 -- Compares two strings in time that depends only on their lengths (never on where they first differ).
-function Signing.constantTimeEqual(a: any, b: any): boolean
+local function constantTimeEqual(a: any, b: any): boolean
 	if typeof(a) ~= "string" or typeof(b) ~= "string" or #a ~= #b then
 		return false
 	end
@@ -833,7 +834,7 @@ end
 Signing.encodeValue = encodeValue
 
 -- The canonical string of a private record (see the header of this section). nil for a malformed record.
-function Signing.privateCanonical(privateServerId: any, branch: any, pin: any, code: any): string?
+local function privateCanonical(privateServerId: any, branch: any, pin: any, code: any): string?
 	if typeof(privateServerId) ~= "string" or privateServerId == "" or typeof(branch) ~= "string" then
 		return nil
 	end
@@ -861,22 +862,22 @@ end
 
 -- The record's mac (lowercase hex), or nil without a key or for a malformed record. `pin` must already be in its stored
 -- (JSON round-tripped) form.
-function Signing.privateMac(key: buffer?, privateServerId: any, branch: any, pin: any, code: any): string?
+local function privateMac(key: buffer?, privateServerId: any, branch: any, pin: any, code: any): string?
 	if typeof(key) ~= "buffer" then
 		return nil
 	end
-	local canonical = Signing.privateCanonical(privateServerId, branch, pin, code)
+	local canonical = privateCanonical(privateServerId, branch, pin, code)
 	if not canonical then
 		return nil
 	end
-	return toHex(Signing.hmacSha256(key, canonical))
+	return toHex(hmacSha256(key, canonical))
 end
 
 -- Checks a stored record ({ branch, pin?, code?, mac?, macv? }, as read) for this server's PrivateServerId, with the key
 -- and its state (Signing.parsePrivateKey):
 --   "ok" (the mac verifies), "bad" (a mac that doesn't verify, or an unknown macv), "missing" (no mac), "nokey" (this
 --   place has no PrivateRecordKey: the caller keeps the old trust), "malformed" (the baked key is unusable: fail closed).
-function Signing.checkPrivateRecord(key: buffer?, state: string, record: any, privateServerId: string): string
+local function checkPrivateRecord(key: buffer?, state: string, record: any, privateServerId: string): string
 	if state == "missing" then
 		return "nokey"
 	end
@@ -886,15 +887,23 @@ function Signing.checkPrivateRecord(key: buffer?, state: string, record: any, pr
 	if typeof(record) ~= "table" or record.mac == nil then
 		return "missing"
 	end
-	if record.macv ~= Signing.PRIVATE_MAC_VERSION then
+	if record.macv ~= PRIVATE_MAC_VERSION then
 		return "bad"
 	end
-	local expected = Signing.privateMac(key, privateServerId, record.branch, record.pin, record.code)
-	if expected and Signing.constantTimeEqual(expected, record.mac) then
+	local expected = privateMac(key, privateServerId, record.branch, record.pin, record.code)
+	if expected and constantTimeEqual(expected, record.mac) then
 		return "ok"
 	end
 	return "bad"
 end
+
+-- Exported for tests and the kernel script, which captures them at boot. Inside, these functions call each other
+-- through locals only: game code can require this module and replace its fields, and must not get the key that way.
+Signing.hmacSha256 = hmacSha256
+Signing.constantTimeEqual = constantTimeEqual
+Signing.privateCanonical = privateCanonical
+Signing.privateMac = privateMac
+Signing.checkPrivateRecord = checkPrivateRecord
 
 -- Tests only: forget everything (keys, memo, rate limits).
 function Signing._reset()
