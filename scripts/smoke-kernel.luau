@@ -4976,6 +4976,12 @@ publish("TypeTorch/pin", deployMessage("P2", FIELDS.P2, { "sig" }))
 check("signed pin runs the experiment", waitFor("pin", function()
 	return running() == "aaaaaaa-111111" and status().experiment ~= nil
 end))
+local resigned = deployMessage("P2", FIELDS.P2, { "sig" })
+resigned.sigF = "changed"
+publish("TypeTorch/pin", resigned)
+check("the same signed pin with its unchecked signature changed is a replay", waitFor("pin replay", function()
+	return said("pin message ignored: a replay")
+end))
 publish("TypeTorch/pin", deployMessage("P3", FIELDS.P3, { "sig" }))
 check("signed unpin goes back to the branch head", waitFor("unpin", function()
 	return running() == "bbbbbbb-222222" and status().experiment == nil

@@ -3463,7 +3463,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 	end
 end
 
-local seenPins: { [string]: number } = {} -- 0.5.10: signed pins this server acted on (sig|sigF -> os.clock())
+local seenPins: { [string]: number } = {} -- 0.5.10: signed pins this server acted on (the signed text -> os.clock())
 local function onPinMessage(message)
 	local ok, data = pcall(HttpService.JSONDecode, HttpService, message.Data)
 	if not ok or typeof(data) ~= "table" then
@@ -3506,7 +3506,8 @@ local function onPinMessage(message)
 				seenPins[sig] = nil
 			end
 		end
-		local sigKey = `{tostring(data.sig)}|{tostring(data.sigF)}`
+		-- The signed text, not the signatures: only one of sig / sigF is checked, so the other could be changed at will.
+		local sigKey = Signing.pinCanonical(data) or ""
 		if seenPins[sigKey] or (lastPin and typeof(lastPin.sentMs) == "number" and data.t < lastPin.sentMs) then
 			warn(`[TypeTorch] pin message ignored: a replay (seen before, or sent before the last pin this server acted on)`)
 			return

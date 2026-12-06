@@ -191,6 +191,26 @@ do
 	check("recheck: a copy that still verifies reads nothing", reads == before and Settings.status().unverified == nil)
 end
 
+-- 3b. Taken by the fallback key, then verified by a main key: a later rotation keeps it, as in 3 ----------------------
+do
+	reads = 0
+	local Settings = load()
+	keys.loaded, keys.mainKeys = false, { M1 = true }
+	stored = record(3, '{"defaultBranch":"prod"}', "M1", "F")
+	Settings.start()
+	waitFor(function()
+		return Settings.current() ~= nil
+	end)
+	keys.loaded = true
+	Settings.recheck()
+	check("recheck: verified by a main key now", Settings.status().verifiedBy == "sig")
+	keys.mainKeys = { M2 = true }
+	Settings.recheck()
+	check("recheck: then kept through a rotation", waitFor(function()
+		return reads == 2 and Settings.status().refused ~= nil
+	end) and Settings.current() ~= nil and Settings.status().unverified == true)
+end
+
 -- 4. field() at boot ---------------------------------------------------------------------------------------------------
 do
 	local Settings = load()
