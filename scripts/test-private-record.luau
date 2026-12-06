@@ -75,6 +75,7 @@ check("strings are length-prefixed", Signing.encodeValue({ a = "x\nb" }) ~= Sign
 local canonical = Signing.privateCanonical("ps-1", "dev", nil, "code-1")
 check("canonical without pin", canonical == "ttpriv1\nps-1\ndev\ncode-1\n")
 check("canonical rejects a missing id", Signing.privateCanonical("", "dev", nil, nil) == nil)
+check("canonical rejects a newline in any field", Signing.privateCanonical("ps\n1", "dev", nil, "c") == nil and Signing.privateCanonical("ps-1", "dev\nx", nil, "c") == nil and Signing.privateCanonical("ps-1", "dev", nil, "x\nc") == nil)
 check("canonical rejects a non-string code", Signing.privateCanonical("ps-1", "dev", nil, 5) == nil)
 
 -- Key states (the kernel script holds the key; Signing keeps none).

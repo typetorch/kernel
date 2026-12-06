@@ -841,6 +841,10 @@ local function privateCanonical(privateServerId: any, branch: any, pin: any, cod
 	if code ~= nil and typeof(code) ~= "string" then
 		return nil
 	end
+	-- A newline would let one signed text read as two different records.
+	if string.find(privateServerId, "\n", 1, true) or string.find(branch, "\n", 1, true) or (code and string.find(code, "\n", 1, true)) then
+		return nil
+	end
 	local pinText = if pin == nil then "" else encodeValue(pin)
 	return table.concat({ PRIVATE_TAG, privateServerId, branch, code or "", pinText }, "\n")
 end
