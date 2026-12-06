@@ -293,9 +293,14 @@ function Settings.recheck()
 	end
 	local signing = signingModule()
 	local canonical = signing and signing.settingsCanonical(good.seq, good.at, good.text)
-	local verified = canonical ~= nil and signing.verify(canonical, good.sig, good.sigF) == true
+	local verified, by = false, nil
+	if canonical then
+		local _
+		verified, _, by = signing.verify(canonical, good.sig, good.sigF)
+	end
 	if verified then
 		good.unverified = nil
+		good.by = by -- taken by the fallback key, now verified by a main key: a later rotation keeps it
 		return
 	end
 	good.unverified = true
