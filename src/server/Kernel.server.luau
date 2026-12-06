@@ -3534,6 +3534,26 @@ Api.init({
 	Messaging = if Messaging.missing then nil else Messaging,
 	-- 0.5.7: nil when the place doesn't map LiveDebug.luau (the API then has no debugDeclare & co.).
 	LiveDebug = if LiveDebug.missing then nil else LiveDebug,
+	-- 0.5.10: api:clientLogs (RemoteDebug.clientLogs, pcalled); nil when the place doesn't map RemoteDebug.luau.
+	clientLogs = if RemoteDebug.missing
+		then nil
+		else function(player: any, since: any)
+			local isPlayer, userId = pcall(function()
+				return player:IsA("Player") and player.UserId
+			end)
+			if not isPlayer or typeof(userId) ~= "number" then
+				return { ok = false, error = "bad_args" }
+			end
+			if Players:GetPlayerByUserId(userId) ~= player then
+				return { ok = false, error = "not_in_server" }
+			end
+			local from = if typeof(since) == "number" and since == since and since >= 0 then since else 0
+			local ok, result = pcall(RemoteDebug.clientLogs, player, from)
+			if not ok then
+				return { ok = false, error = string.sub(tostring(result), 1, 200) }
+			end
+			return { ok = true, entries = result }
+		end,
 	-- 0.3.8 (plans/20): the signed settings, server only.
 	settings = function()
 		return Registry.settings.copy()

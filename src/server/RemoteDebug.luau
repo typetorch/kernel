@@ -214,7 +214,7 @@ end
 
 local LOG_KINDS = { output = true, info = true, warning = true, error = true }
 local nextLogsId = 0
-local pendingLogs: { [number]: { player: Player, done: boolean, logs: any } } = {}
+local pendingLogs: { [number]: { player: Player, done: boolean, logs: any, deadline: number } } = {}
 
 -- A client's reply, checked field by field (it comes from an untrusted client): at most RD_CLIENT_LOGS_MAX entries and
 -- RD_CLIENT_LOGS_BYTES bytes, the newest kept, oldest first.
@@ -262,13 +262,21 @@ function RemoteDebug.onClientLogs(player: Player, payload: any)
 end
 
 -- Asks `player`'s kernel client for its log ring after `since`; yields until it answers (or the timeout).
+-- 0.5.10: also api:clientLogs (a generation thread, which a swap's hard stop can end mid-wait): every call first drops
+-- the asks whose deadline passed, so a killed waiter leaves no entry behind for long.
 function RemoteDebug.clientLogs(player: Player, since: number?)
+	local now = deps.clock()
+	for staleId, stale in pendingLogs do
+		if now > stale.deadline + 1 then
+			pendingLogs[staleId] = nil
+		end
+	end
 	nextLogsId += 1
 	local id = nextLogsId
-	local pending = { player = player, done = false, logs = nil }
+	local deadline = now + (Constants.RD_CLIENT_LOGS_TIMEOUT or 5)
+	local pending = { player = player, done = false, logs = nil, deadline = deadline }
 	pendingLogs[id] = pending
 	deps.kernelSend(player, Constants.CHANNEL_RDLOGS or "__tt/rdlogs", { id = id, since = since or 0 })
-	local deadline = deps.clock() + (Constants.RD_CLIENT_LOGS_TIMEOUT or 5)
 	while not pending.done and deps.clock() < deadline do
 		deps.wait(0.05)
 	end
@@ -280,6 +288,15 @@ function RemoteDebug.clientLogs(player: Player, since: number?)
 		error("bad_reply: the player's client sent something that isn't a log list", 0)
 	end
 	return pending.logs
+end
+
+-- 0.5.10: asks still waiting for an answer (tests).
+function RemoteDebug.pendingClientLogs(): number
+	local count = 0
+	for _ in pendingLogs do
+		count += 1
+	end
+	return count
 end
 
 -- Plain data -----------------------------------------------------------------------------------------------------------

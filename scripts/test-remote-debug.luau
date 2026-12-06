@@ -425,6 +425,25 @@ do
 	end)
 	advance(6)
 	check("client logs: no answer in RD_CLIENT_LOGS_TIMEOUT s is an error", late ~= nil and late.ok == false and string.find(tostring(late.value), "no_reply", 1, true) ~= nil)
+	-- 0.5.10 (api:clientLogs runs on generation threads): a waiter killed mid-wait (a swap's hard stop) leaves its ask
+	-- behind; the next call drops asks whose deadline passed.
+	check("client logs: nothing pending after the answers and the timeout", RemoteDebug.pendingClientLogs() == 0)
+	local killed = coroutine.create(function()
+		RemoteDebug.clientLogs(playerA, 0)
+	end)
+	coroutine.resume(killed) -- yields in deps.wait; never resumed again (as if its generation were hard-stopped)
+	check("client logs: a killed waiter's ask stays pending", RemoteDebug.pendingClientLogs() == 1)
+	clock += (Constants.RD_CLIENT_LOGS_TIMEOUT or 5) + 2
+	local swept = nil
+	spawn(function()
+		local ok, value = pcall(RemoteDebug.clientLogs, playerA, 0)
+		swept = { ok = ok, value = value }
+	end)
+	advance(0.2)
+	check("client logs: the next ask drops the expired one (only the new ask pends)", RemoteDebug.pendingClientLogs() == 1)
+	RemoteDebug.onClientLogs(playerA, { id = sent[#sent].payload.id, logs = {} })
+	advance(0.2)
+	check("client logs: an empty answer is ok (no entries)", swept ~= nil and swept.ok == true and #swept.value == 0 and RemoteDebug.pendingClientLogs() == 0)
 end
 
 -- 8. Instant wake (0.5.1; plans/25 "Instant wake") ------------------------------------------------------------------------
