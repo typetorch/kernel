@@ -1802,8 +1802,10 @@ swapTo = function(head, reason: string, by: number?, announced: boolean?)
 	print("[TypeTorch] swap " .. HttpService:JSONEncode(report))
 	pcall(Bundle.noteSwap, { report = report, seq = head.seq, by = by, at = os.time() }) -- 0.5.3: deploy.reports
 	Fleet.heartbeat("swap")
+	-- 0.5.10 (audit C5): one thread per player: a dev check that waits on a web call never holds up the swap's tail
+	-- (health check, reports, the queued head).
 	for _, player in Players:GetPlayers() do
-		sendDevStatus(player)
+		task.spawn(sendDevStatus, player)
 	end
 	if report.ok then
 		local generation = current
@@ -2986,6 +2988,11 @@ local function switchBranch(player: Player?, branch: string)
 	if not head then
 		return { ok = false, error = `no {if requiresSignatures(branch) then "signed " else ""}artifact on branch {branch}` }
 	end
+	-- 0.5.10 (audit C2): wait for a swap in flight (bounded) so this one runs now, not queued with its outcome lost.
+	local lockDeadline = os.clock() + 30
+	while (busy or restoring) and os.clock() < lockDeadline do
+		task.wait(0.1)
+	end
 	if kind ~= "studio" then
 		local saved, err = Registry.setPrivateBranch(game.PrivateServerId, branch, if player then player.UserId else 0)
 		if not saved then
@@ -3042,6 +3049,12 @@ ownerSwitch = function(player: Player, request)
 		local head = if devRules then Registry.branchHead(branch) else signedHead(branch)
 		if not head or typeof(head.assetId) ~= "number" then
 			return { ok = false, error = `no {if devRules then "" else "signed "}build on {branch}` }
+		end
+		-- 0.5.10 (audit C2): wait for a swap in flight (bounded): a queued swap's outcome is lost, and this server would
+		-- keep the new branch's rules over the old build if it later failed.
+		local lockDeadline = os.clock() + 30
+		while (busy or restoring) and os.clock() < lockDeadline do
+			task.wait(0.1)
 		end
 		local old = { myBranch, appliedSeq, ownerBranch, lastSwitch }
 		ownerBranch = if devRules then branch else nil
@@ -4057,6 +4070,9 @@ Players.PlayerAdded:Connect(function(player)
 end)
 Players.PlayerRemoving:Connect(function(player)
 	lastDev[player] = nil
+	if Access.forget then
+		Access.forget(player.UserId) -- 0.5.10 (audit C6)
+	end
 	Fleet.heartbeat("players")
 	Bundle.playerRemoving(player, clientStatus[player]) -- 0.5.3: kept BUNDLE_LEFT_SECONDS with their client status
 	clientStatus[player] = nil
@@ -4074,6 +4090,21 @@ local keysRead = false
 task.spawn(function()
 	Signing.refresh("boot")
 	keysRead = true
+	-- 0.5.10 (audit C7): a failed boot read is retried after 5, 15, 30 and 60 s (it used to wait for the 10-minute
+	-- periodic read, with only the fallback key meanwhile).
+	for _, delay in { 5, 15, 30, 60 } do
+		if Signing.loaded() or closing then
+			break
+		end
+		task.wait(delay)
+		local read, changed = Signing.refresh("boot")
+		if not read then
+			break -- no key asset configured
+		end
+		if changed then
+			followHead("poll", true)
+		end
+	end
 end)
 Registry.start() -- 0.3.8: the signed settings (one DataStore read; the sync loop retries a failure)
 Registry.startBootReads() -- the MemoryStore and DataStore copies of the heads, in parallel
@@ -4192,9 +4223,17 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			bundleDone = true
 		end)
 		-- The fleet API hears a clean close (not a lost server), in parallel with the generation's handler.
-		task.spawn(Fleet.closing, 3)
+		-- 0.5.10 (audit C4): both are waited for below (within the close deadline), or Roblox ends their requests.
+		local fleetDone, errorsDone = false, false
+		task.spawn(function()
+			pcall(Fleet.closing, 3)
+			fleetDone = true
+		end)
 		-- 0.4.0: the last error reports go out too.
-		task.spawn(Errors.closing)
+		task.spawn(function()
+			pcall(Errors.closing)
+			errorsDone = true
+		end)
 		-- 0.5.0: no new remote debug polls (0.5.7: and no stream posts).
 		RemoteDebug.close()
 		LiveDebug.close()
@@ -4228,6 +4267,10 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			end
 		end
 		while not bundleDone and os.clock() < closeStarted + Constants.CLOSE_DEADLINE do
+			task.wait()
+		end
+		local telemetryDeadline = closeStarted + math.min(4, Constants.CLOSE_DEADLINE)
+		while not (fleetDone and errorsDone) and os.clock() < telemetryDeadline do
 			task.wait()
 		end
 	end
