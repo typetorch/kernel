@@ -270,4 +270,16 @@ function Access.isDevUserId(userId: number): boolean
 	return hasBadge(userId)
 end
 
+-- 0.5.10 (audit C6): a player left: forget their cached badge, ownership and failed web calls, so the caches don't grow
+-- over a long server life and a rejoin is checked fresh (a dev badge granted or a group rank changed meanwhile).
+function Access.forget(userId: number)
+	if typeof(userId) ~= "number" then
+		return
+	end
+	badgeCache[userId] = nil
+	ownerCache[userId] = nil
+	failedAt[`rank:{userId}`] = nil
+	failedAt[`badge:{userId}`] = nil
+end
+
 return Access
