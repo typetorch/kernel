@@ -640,6 +640,10 @@ end
 local function hintFor(code: number?, errorText: string?): string
 	local text = errorText or ""
 	if code == 401 or code == 403 then
+		local current = deps.target()
+		if current and current.via == "secret" then
+			return `the key in secret {current.secret} is wrong (its value in the Secrets Store, Creator Hub)`
+		end
 		return "the backend key is wrong (settings.backend.key: run typetorch backend setup)"
 	elseif code == 404 then
 		return "no /v1/errors at this URL (an older backend? check settings.backend.url)"
@@ -811,7 +815,7 @@ local function post(body)
 	local request = {
 		Url = target.url .. Constants.ERRORS_PATH,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. target.token },
+		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = target.auth or ("Bearer " .. tostring(target.token)) },
 		Body = encoded,
 	}
 	if deps.gzip and #encoded > 1024 then
