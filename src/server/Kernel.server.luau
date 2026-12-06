@@ -1463,69 +1463,71 @@ end
 -- Studio play tests only see Local Secrets (File > Experience Settings > Security); Fleet doesn't run there anyway.
 -- The Secret's value never enters Luau memory: printing it gives "Secret(name)", and it can only go into a request's
 -- URL or headers.
-local SECRET_CACHE_SECONDS, SECRET_MISS_SECONDS = 600, 60
-local secretCache: { [string]: { secret: any, why: string?, at: number } } = {}
-local function getSecret(name: string): (any, string?)
-	local cached = secretCache[name]
-	local now = os.clock()
-	if cached and now - cached.at < (if cached.secret ~= nil then SECRET_CACHE_SECONDS else SECRET_MISS_SECONDS) then
-		return cached.secret, cached.why
+do -- scoped: the main chunk is near Luau's 200-local limit
+	local SECRET_CACHE_SECONDS, SECRET_MISS_SECONDS = 600, 60
+	local secretCache: { [string]: { secret: any, why: string?, at: number } } = {}
+	local function getSecret(name: string): (any, string?)
+		local cached = secretCache[name]
+		local now = os.clock()
+		if cached and now - cached.at < (if cached.secret ~= nil then SECRET_CACHE_SECONDS else SECRET_MISS_SECONDS) then
+			return cached.secret, cached.why
+		end
+		local ok, value = pcall(HttpService.GetSecret, HttpService, name)
+		local entry = { secret = nil, why = nil, at = now }
+		if ok and value ~= nil then
+			entry.secret = value
+		else
+			-- Roblox's message ("Can't find secret with given key") names the key, never a value.
+			entry.why = string.sub(string.gsub(tostring(value), "%c", " "), 1, 120)
+		end
+		secretCache[name] = entry
+		return entry.secret, entry.why
 	end
-	local ok, value = pcall(HttpService.GetSecret, HttpService, name)
-	local entry = { secret = nil, why = nil, at = now }
-	if ok and value ~= nil then
-		entry.secret = value
-	else
-		-- Roblox's message ("Can't find secret with given key") names the key, never a value.
-		entry.why = string.sub(string.gsub(tostring(value), "%c", " "), 1, 120)
-	end
-	secretCache[name] = entry
-	return entry.secret, entry.why
-end
 
-Fleet.configure({
-	http = Budget.wrap(HttpService, "kernel", "http", "fleet"), -- 0.4.0: counted for the budget view
-	jobId = game.JobId,
-	active = game.JobId ~= "" and serverType() ~= "studio",
-	-- 0.4.0 (plans/21 C): the settings' `backend` = { url, key } first; `fleet` = { url, token } (0.3.8; before, the
-	-- ConfigService key TypeTorchFleet) only while `backend` is missing.
-	-- Secrets store: the settings' `secrets` map (names only, never values) may name a Secrets Store entry for the key:
-	-- secrets["backend.key"] for `backend`, secrets["fleet.token"] for `fleet` (each value is opaque: only where it is
-	-- stored changes).
-	readSettings = function()
-		local ok, backend = Registry.settingsField("backend")
-		if not ok then
-			return false, nil, nil, nil
-		end
-		local _, secrets = Registry.settingsField("secrets")
-		local names = if typeof(secrets) == "table" then secrets else {}
-		if backend ~= nil then
-			return true, backend, "backend", names["backend.key"]
-		end
-		local fleetOk, fleet = Registry.settingsField("fleet")
-		return fleetOk, fleet, "fleet", names["fleet.token"]
-	end,
-	getSecret = getSecret,
-	status = fleetStatus,
-	-- 0.4.0: heartbeats carry the budget summary (`bu`; the backend stores it per server). 0.4.2: and `pf` (TPS since the
-	-- last heartbeat, physics FPS); memory stays in `bu.mem`.
-	heartbeatExtra = function()
-		return { bu = Budget.summary(), pf = Budget.perfWindow() }
-	end,
-	-- 0.5.8: the data center's IATA code ("IAD"; "" in Studio). Fleet.luau reads it in a pcall (older engines lack it)
-	-- and sends it as the heartbeat's `region`.
-	serverRegion = function()
-		return (game :: any).ServerRegion
-	end,
-	encode = function(value)
-		return HttpService:JSONEncode(value)
-	end,
-	decode = function(text)
-		return HttpService:JSONDecode(text)
-	end,
-	warn = warn,
-	print = print,
-})
+	Fleet.configure({
+		http = Budget.wrap(HttpService, "kernel", "http", "fleet"), -- 0.4.0: counted for the budget view
+		jobId = game.JobId,
+		active = game.JobId ~= "" and serverType() ~= "studio",
+		-- 0.4.0 (plans/21 C): the settings' `backend` = { url, key } first; `fleet` = { url, token } (0.3.8; before, the
+		-- ConfigService key TypeTorchFleet) only while `backend` is missing.
+		-- Secrets store: the settings' `secrets` map (names only, never values) may name a Secrets Store entry for the key:
+		-- secrets["backend.key"] for `backend`, secrets["fleet.token"] for `fleet` (each value is opaque: only where it is
+		-- stored changes).
+		readSettings = function()
+			local ok, backend = Registry.settingsField("backend")
+			if not ok then
+				return false, nil, nil, nil
+			end
+			local _, secrets = Registry.settingsField("secrets")
+			local names = if typeof(secrets) == "table" then secrets else {}
+			if backend ~= nil then
+				return true, backend, "backend", names["backend.key"]
+			end
+			local fleetOk, fleet = Registry.settingsField("fleet")
+			return fleetOk, fleet, "fleet", names["fleet.token"]
+		end,
+		getSecret = getSecret,
+		status = fleetStatus,
+		-- 0.4.0: heartbeats carry the budget summary (`bu`; the backend stores it per server). 0.4.2: and `pf` (TPS since the
+		-- last heartbeat, physics FPS); memory stays in `bu.mem`.
+		heartbeatExtra = function()
+			return { bu = Budget.summary(), pf = Budget.perfWindow() }
+		end,
+		-- 0.5.8: the data center's IATA code ("IAD"; "" in Studio). Fleet.luau reads it in a pcall (older engines lack it)
+		-- and sends it as the heartbeat's `region`.
+		serverRegion = function()
+			return (game :: any).ServerRegion
+		end,
+		encode = function(value)
+			return HttpService:JSONEncode(value)
+		end,
+		decode = function(text)
+			return HttpService:JSONDecode(text)
+		end,
+		warn = warn,
+		print = print,
+	})
+end
 
 -- 0.4.0 (plans/21 C): the budget view and the error reports (see the requires at the top). Errors go to the same
 -- backend as the heartbeats (Fleet.target(): settings.backend, else settings.fleet); clients forward theirs on
