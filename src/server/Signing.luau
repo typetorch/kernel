@@ -743,6 +743,172 @@ function Signing.summary()
 	}
 end
 
+-- Private records (audit S2.1) ----------------------------------------------------------------------------------------
+-- DataStore "TypeTorch" key private/<PrivateServerId> says which branch (and pin) a reserved server boots. Anyone who
+-- can write the universe's DataStores (a leaked Open Cloud key) could point reserved servers at a branch they control,
+-- so the kernel MACs every record it writes with PrivateRecordKey: a random secret `typetorch kernel deploy` bakes into
+-- ServerStorage.TypeTorchKernelSecrets (never replicated, never in a DataStore, never logged; the kernel script reads it
+-- once at boot into a local, removes the folder before any payload runs, and passes the key to the functions below). A reserved server follows a non-default branch or a pin only
+-- when the record's `mac` verifies. A place without the key (an older CLI) keeps the old trust, with a warning.
+--   mac  = lowercase hex HMAC-SHA256(key, canonical), macv = 1
+--   canonical = ttpriv1 \n <PrivateServerId> \n <branch> \n <code or ""> \n <pin encoding or "">
+-- The pin is encoded canonically (sorted keys, typed, length-prefixed strings; see `encodeValue`) after the same JSON
+-- round trip a DataStore applies, so the reader sees exactly what the writer MACed.
+
+local PRIVATE_TAG = "ttpriv1"
+local PRIVATE_MAC_VERSION = 1
+Signing.PRIVATE_MAC_VERSION = PRIVATE_MAC_VERSION
+-- The key is never module state here: game code on the server can require this ModuleScript, so whoever holds the key
+-- (the kernel script, in a local) passes it in. These functions never print, log or return it.
+
+-- HMAC-SHA256 (RFC 2104) on the vendored SHA256. Returns the 32-byte digest.
+local function hmacSha256(key: buffer, message: string): buffer
+	local block = 64
+	local k = key
+	if buffer.len(k) > block then
+		local _, digest = SHA256(k)
+		k = digest
+	end
+	local inner = buffer.create(block + #message)
+	local outer = buffer.create(block + 32)
+	for index = 0, block - 1 do
+		local byte = if index < buffer.len(k) then buffer.readu8(k, index) else 0
+		buffer.writeu8(inner, index, bit32.bxor(byte, 0x36))
+		buffer.writeu8(outer, index, bit32.bxor(byte, 0x5c))
+	end
+	buffer.writestring(inner, block, message)
+	local _, innerDigest = SHA256(inner)
+	buffer.copy(outer, block, innerDigest)
+	local _, digest = SHA256(outer)
+	return digest
+end
+
+local function toHex(bytes: buffer): string
+	local parts = table.create(buffer.len(bytes))
+	for index = 0, buffer.len(bytes) - 1 do
+		parts[index + 1] = string.format("%02x", buffer.readu8(bytes, index))
+	end
+	return table.concat(parts)
+end
+Signing.toHex = toHex
+
+-- Compares two strings in time that depends only on their lengths (never on where they first differ).
+local function constantTimeEqual(a: any, b: any): boolean
+	if typeof(a) ~= "string" or typeof(b) ~= "string" or #a ~= #b then
+		return false
+	end
+	local diff = 0
+	for index = 1, #a do
+		diff = bit32.bor(diff, bit32.bxor(string.byte(a, index), string.byte(b, index)))
+	end
+	return diff == 0
+end
+
+-- A deterministic, unambiguous encoding of a JSON-shaped value: s<len>:<text>, n<%.17g>, b1 / b0, t{<key><value>...}
+-- with keys sorted by their own encoding, x for anything else.
+local function encodeValue(value: any, depth: number?): string
+	local kind = typeof(value)
+	if kind == "string" then
+		return `s{#value}:{value}`
+	elseif kind == "number" then
+		return "n" .. string.format("%.17g", value)
+	elseif kind == "boolean" then
+		return if value then "b1" else "b0"
+	elseif kind == "table" and (depth or 0) < 8 then
+		local pairsList = {}
+		for key, item in value do
+			table.insert(pairsList, { encodeValue(key, 8), encodeValue(item, (depth or 0) + 1) })
+		end
+		table.sort(pairsList, function(x, y)
+			return x[1] < y[1]
+		end)
+		local parts = table.create(#pairsList * 2)
+		for _, entry in pairsList do
+			table.insert(parts, entry[1])
+			table.insert(parts, entry[2])
+		end
+		return `t{#pairsList}\{{table.concat(parts)}}`
+	end
+	return "x"
+end
+Signing.encodeValue = encodeValue
+
+-- The canonical string of a private record (see the header of this section). nil for a malformed record.
+local function privateCanonical(privateServerId: any, branch: any, pin: any, code: any): string?
+	if typeof(privateServerId) ~= "string" or privateServerId == "" or typeof(branch) ~= "string" then
+		return nil
+	end
+	if code ~= nil and typeof(code) ~= "string" then
+		return nil
+	end
+	-- A newline would let one signed text read as two different records.
+	if string.find(privateServerId, "\n", 1, true) or string.find(branch, "\n", 1, true) or (code and string.find(code, "\n", 1, true)) then
+		return nil
+	end
+	local pinText = if pin == nil then "" else encodeValue(pin)
+	return table.concat({ PRIVATE_TAG, privateServerId, branch, code or "", pinText }, "\n")
+end
+
+-- Parses the PrivateRecordKey attribute's value (64 hex digits = 32 bytes). Returns (key?, state): "baked", "missing"
+-- (nil or "") or "malformed".
+function Signing.parsePrivateKey(raw: any): (buffer?, string)
+	if raw == nil or raw == "" then
+		return nil, "missing"
+	elseif typeof(raw) == "string" and #raw == 64 and string.match(raw, "^%x+$") then
+		local bytes = buffer.create(32)
+		for index = 0, 31 do
+			buffer.writeu8(bytes, index, tonumber(string.sub(raw, index * 2 + 1, index * 2 + 2), 16) :: number)
+		end
+		return bytes, "baked"
+	end
+	return nil, "malformed"
+end
+
+-- The record's mac (lowercase hex), or nil without a key or for a malformed record. `pin` must already be in its stored
+-- (JSON round-tripped) form.
+local function privateMac(key: buffer?, privateServerId: any, branch: any, pin: any, code: any): string?
+	if typeof(key) ~= "buffer" then
+		return nil
+	end
+	local canonical = privateCanonical(privateServerId, branch, pin, code)
+	if not canonical then
+		return nil
+	end
+	return toHex(hmacSha256(key, canonical))
+end
+
+-- Checks a stored record ({ branch, pin?, code?, mac?, macv? }, as read) for this server's PrivateServerId, with the key
+-- and its state (Signing.parsePrivateKey):
+--   "ok" (the mac verifies), "bad" (a mac that doesn't verify, or an unknown macv), "missing" (no mac), "nokey" (this
+--   place has no PrivateRecordKey: the caller keeps the old trust), "malformed" (the baked key is unusable: fail closed).
+local function checkPrivateRecord(key: buffer?, state: string, record: any, privateServerId: string): string
+	if state == "missing" then
+		return "nokey"
+	end
+	if typeof(key) ~= "buffer" then
+		return "malformed"
+	end
+	if typeof(record) ~= "table" or record.mac == nil then
+		return "missing"
+	end
+	if record.macv ~= PRIVATE_MAC_VERSION then
+		return "bad"
+	end
+	local expected = privateMac(key, privateServerId, record.branch, record.pin, record.code)
+	if expected and constantTimeEqual(expected, record.mac) then
+		return "ok"
+	end
+	return "bad"
+end
+
+-- Exported for tests and the kernel script, which captures them at boot. Inside, these functions call each other
+-- through locals only: game code can require this module and replace its fields, and must not get the key that way.
+Signing.hmacSha256 = hmacSha256
+Signing.constantTimeEqual = constantTimeEqual
+Signing.privateCanonical = privateCanonical
+Signing.privateMac = privateMac
+Signing.checkPrivateRecord = checkPrivateRecord
+
 -- Tests only: forget everything (keys, memo, rate limits).
 function Signing._reset()
 	keyAssetId, fallbackKey, fallbackText, configError = nil, nil, nil, nil

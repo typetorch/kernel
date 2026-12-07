@@ -283,10 +283,13 @@ function Api.forEntry(entry: Script)
 	-- records it in the private branch registry on THIS server's branch, so it boots this branch's head like a newServer
 	-- server instead of the universe's default branch. It does NOT teleport: the game teleports with its own
 	-- TeleportOptions (ReservedServerAccessCode = accessCode, SetTeleportData). Never another branch (prod game code
-	-- must not start dev builds); `options` is reserved for later and ignored. No dev check; at most RESERVE_PER_MINUTE
-	-- (20) calls a minute per server. Yields. Returns { ok, accessCode?, privateServerId?, branch?, error? }; error =
-	-- "studio" | "rate limited" | "no branch" | "no artifact on branch <b>" | "ReserveServer: ..." | "could not save the
-	-- branch: ...". The access code is server-only data: never send it to a client. Its presence marks a 0.5.9 kernel.
+	-- must not start dev builds). `options` (0.5.10): { keepPin = true } carries this server's own pin when it runs
+	-- pinned, { by = UserId } is stored as the record's setBy (the framework's Migrate). The record carries the kernel's
+	-- mac (audit S2.1): records written any other way are ignored by reserved servers once the place has a
+	-- PrivateRecordKey. No dev check; at most RESERVE_PER_MINUTE (20) calls a minute per server. Yields. Returns
+	-- { ok, accessCode?, privateServerId?, branch?, pinned?, error? }; error = "studio" | "rate limited" | "no branch" |
+	-- "no artifact on branch <b>" | "ReserveServer: ..." | "could not save the branch: ...". The access code is
+	-- server-only data: never send it to a client. Its presence marks a 0.5.9 kernel.
 	function api:reserveServer(options: any?)
 		return services.reserveServer(options)
 	end

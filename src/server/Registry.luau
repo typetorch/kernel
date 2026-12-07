@@ -35,6 +35,7 @@
 -- JSON and `BootAssetId` attributes (stand-ins for a ConfigService registry Studio couldn't read) are gone.
 
 local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
 local Constants = require(game:GetService("ReplicatedStorage"):WaitForChild("TypeTorchKernelShared"):WaitForChild("Constants"))
 
 -- 0.3.8: the signed settings. A place project that lists the kernel's files one by one and doesn't map Settings.luau yet
@@ -779,9 +780,13 @@ end
 
 -- In-game DataStore (game-written data) ---------------------------------------------------------------------------
 
--- A private or reserved server's stored choice: { branch, setBy, setAt, pin?, code? } or nil; (nil, error) when the read
--- failed. `code` (0.3.2) is a reserved server's access code (newServer and the framework's Migrate store it).
-function Registry.privateOverride(privateServerId: string): (any, string?)
+-- A private or reserved server's stored choice: { branch, setBy, setAt, pin?, code?, mac?, macv? } or nil; (nil, error)
+-- when the read failed. `code` (0.3.2) is a reserved server's access code (newServer and the framework's Migrate store
+-- it). `macState` (audit S2.1) says whether the record's mac verifies for this id (checked on the record as read, before
+-- any field is dropped below) by `check(record, id)`, which the kernel passes (it holds the key; game code can require
+-- this module, so nothing here keeps it): "ok", "bad", "missing", "nokey" (the place has no key), "malformed" (an
+-- unusable key), or "unchecked" (no `check` given: treated like a failed check).
+function Registry.privateOverride(privateServerId: string, check: ((any, string) -> string)?): (any, string?)
 	local ok, value = pcall(function()
 		return getStore():GetAsync("private/" .. privateServerId)
 	end)
@@ -791,6 +796,12 @@ function Registry.privateOverride(privateServerId: string): (any, string?)
 	if typeof(value) ~= "table" or typeof(value.branch) ~= "string" then
 		return nil, nil
 	end
+	local state = "unchecked"
+	if check then
+		local checked, result = pcall(check, value, privateServerId)
+		state = if checked and typeof(result) == "string" then result else "bad"
+	end
+	value.macState = state
 	if typeof(value.pin) ~= "table" or typeof(value.pin.assetId) ~= "number" then
 		value.pin = nil
 	end
@@ -807,16 +818,24 @@ end
 
 -- `pin` (optional) makes the server boot that artifact instead of the branch head; see the header. `code` (0.3.2,
 -- optional): the reserved server's access code (newServer); a record's existing code is kept when none is given.
-function Registry.setPrivateBranch(privateServerId: string, branch: string, userId: number, pin: any?, code: string?): (boolean, string?)
+-- `mac` (audit S2.1, the kernel's): (id, branch, pin, code) -> hex?; the record carries `mac` + `macv` when it gives one.
+function Registry.setPrivateBranch(privateServerId: string, branch: string, userId: number, pin: any?, code: string?, mac: ((string, string, any, string?) -> string?)?): (boolean, string?)
 	local ok, err = pcall(function()
+		-- The pin as the DataStore will hand it back (its JSON round trip), so the reader MACs exactly what was MACed here.
+		local stored = if pin ~= nil then HttpService:JSONDecode(HttpService:JSONEncode(pin)) else nil
 		getStore():UpdateAsync("private/" .. privateServerId, function(existing)
 			local keep = if typeof(existing) == "table" and typeof(existing.code) == "string" then existing.code else nil
+			local finalCode = code or keep
+			local macText = if mac then mac(privateServerId, branch, stored, finalCode) else nil
 			return {
 				branch = branch,
 				setBy = userId,
 				setAt = DateTime.now():ToIsoDate(),
-				pin = pin,
-				code = code or keep,
+				pin = stored,
+				code = finalCode,
+				-- Audit S2.1: absent when the place has no PrivateRecordKey (the reader then keeps the old trust).
+				mac = macText,
+				macv = if macText then 1 else nil,
 			}
 		end)
 	end)
