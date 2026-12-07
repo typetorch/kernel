@@ -10,7 +10,10 @@
 -- that spawn them themselves); a place whose CharacterAutoLoads is already off is left alone too. A swap of a running
 -- generation never holds anybody.
 --
--- When the head and the last-known-good chain ran nothing at boot, the user's order is 4 -> 3 -> 5 -> 2:
+-- When the head and the last-known-good chain ran nothing at boot, the user's order is 4 -> 3 -> (blind) -> 5 -> 2.
+-- Audit S3 (0.5.10): the kernel's BOOT FAIL-SAFE (an unverified stored head on a prod server that never ran anything,
+-- alert booted_unverified) is the step after 3, in the chain and in each recovery round, so unverified code runs only
+-- when every signed option failed (it ran before peers and the backup until 0.5.10):
 --   4. PEERS: a kernel roll call (an ask { rc = 1 } on TypeTorch/deploy, replies on TypeTorch/peers/<JobId>) asks the
 --      branch's live servers which build they run healthy for a while; the most common one runs. Prod servers take it
 --      only when this kernel trusts it (the kernel's trustPeer: a valid signature, a deployment entry that verifies,
@@ -81,6 +84,10 @@ local deps = {
 		return false -- Studio local payload: the dev's own code; never replaced by a peer build or the backup
 	end,
 	swapTo = nil, -- (head, reason) -> report
+	-- Audit S3: the kernel's boot fail-safe (an unverified stored head), the last step after peers and the backup.
+	tryBlind = function()
+		return false
+	end,
 	admitBackup = function(head)
 		return head
 	end,
@@ -617,7 +624,10 @@ local function startRecovery()
 				end
 			end
 			if deps.current() == nil and not deps.closing() then
-				tryBackup(reasonNow()) -- the backup stays the last resort
+				tryBackup(reasonNow()) -- the backup stays the last signed resort
+			end
+			if deps.current() == nil and not deps.closing() and not deps.everRan() then
+				deps.tryBlind() -- audit S3: the unverified fail-safe, after everything signed (first generation only)
 			end
 			current = deps.current()
 			-- Without a usable branch head (a prod server with no trusted head), a real build is as good as it gets: the
@@ -870,7 +880,9 @@ function Fallback.onClientReport(player: Player, info)
 	if typeof(info) ~= "table" or info.ok == true or not current or info.g ~= current.name or player.Parent == nil then
 		return
 	end
-	if info.resent == true or resent[player] == info.g then
+	-- 0.5.10 (audit S7): only a copy this server re-sent counts (the client's own `resent` flag is untrusted: an exploiting
+	-- client would skip straight to the move, its alert, event and roll call).
+	if resent[player] == info.g then
 		moveClient(player, info.g) -- the re-sent copy failed too
 	elseif info.retried == true then
 		resendTo(player, current)
@@ -987,6 +999,9 @@ local function runChain(why: string)
 			chain.result = "peers"
 		elseif not deps.current() and tryBackup(reason) then
 			chain.result = "backup"
+		elseif not deps.current() and not deps.closing() and deps.tryBlind() then
+			-- Audit S3: an unverified stored head only after every signed option (head, last known good, peers, backup).
+			chain.result = "blind"
 		elseif deps.current() then
 			chain.result = "other"
 		else
@@ -1002,6 +1017,20 @@ local function runChain(why: string)
 	if not deps.headRunning() then
 		startRecovery()
 	end
+end
+
+-- Audit S3: the kernel booted again because its stored heads came in late (after this episode's chain ran nothing:
+-- peers and the backup already failed) and still nothing verified runs: the unverified fail-safe now, as the chain
+-- would have, instead of waiting for the first recovery round (past the boot budget). Returns whether one runs.
+function Fallback.lateBlind(): boolean
+	if not chain.done or chain.running or chain.result ~= "nothing" or deps.current() or deps.closing() or deps.everRan() then
+		return false
+	end
+	local ok = deps.tryBlind()
+	if ok then
+		chain.result = "blind"
+	end
+	return ok
 end
 
 -- The watchdog. `Fallback.start()` is called once the kernel's boot section returned.

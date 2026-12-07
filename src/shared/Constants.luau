@@ -330,6 +330,8 @@ return {
 	-- Clients: one batch per ERRORS_CLIENT_GAP s at most, ERRORS_CLIENT_BATCH entries each (the server takes one per
 	-- ERRORS_CLIENT_SERVER_GAP s per player and drops the rest, counted); a client's count per entry is capped.
 	ERRORS_CLIENT_GAP = 10,
+	-- 0.5.10 (audit S7): client start reports (__tt/client) taken per player per minute; the rest are dropped.
+	CLIENT_REPORTS_PER_MINUTE = 20,
 	ERRORS_CLIENT_SERVER_GAP = 5,
 	ERRORS_CLIENT_BATCH = 10,
 	ERRORS_CLIENT_COUNT_MAX = 1000,
