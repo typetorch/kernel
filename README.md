@@ -69,7 +69,7 @@ use `:` (roblox-ts calls interface methods that way). Details of each are in the
   `sendUnreliable`, `broadcastUnreliable`, `status`, `logs`, `branches`, `reload`, `rollback`, `switchBranch`,
   `artifacts`, `pinArtifact`, `newServer`, `pinned`, `onPending`, `onDevChanged`, `requestReload`, `experiment`,
   `unpin`, `keys`, `reportError`, `onClose`, `fleetStatus`, `onDeployReport`, `deployReports`, `accessCode`,
-  `reserveServer`,
+  `reserveServer`, `clientLogs`,
   `settings`, `settingsStatus`, `onSettingsChanged`, `messagingSubscribe`, `messagingPublish`, `messagingStatus`,
   `onRollCall`, `runDetached`, `setAnalyticsId`, `budgetCount`, `budget`, `onRemoteDebug`, `debugDeclare`,
   `onDebugCommand`, `onDebugColumn`, `onDebugStream`, `debugColumnsChanged`.
@@ -416,6 +416,14 @@ under "Owners and owner switches" below.
   `"rate limited"`, `"no branch"`, `"no artifact on branch <b>"`, `"ReserveServer: ..."` or `"could not save the
   branch: ..."` (the code is never handed out without its record). The access code is server-only data. Its presence
   marks a 0.5.9 kernel (the framework's `TypeTorch.reserveServer`).
+- One player's client logs for the framework (0.5.10): `api:clientLogs(player, since?)` asks that player's KERNEL
+  client over `__tt/rdlogs` (the explorer's `player.logs` path), so the dev menu's Logs > Others and Claude's
+  player-log tool work for every player, also those whose client never loads the on-demand dev tools. Yields up to
+  `RD_CLIENT_LOGS_TIMEOUT` (5) s and never throws: `{ ok = true, entries }` (newest after `since`, oldest first, at
+  most `RD_CLIENT_LOGS_MAX` entries / `RD_CLIENT_LOGS_BYTES` bytes, texts cut at 600 bytes, checked field by field) or
+  `{ ok = false, error }`, `error` = `"bad_args"`, `"not_in_server"`, `"no_reply: ..."` or `"bad_reply: ..."`. No dev
+  check or rate limit here (the framework checks who asks). Missing when the place doesn't map RemoteDebug.luau; its
+  presence marks a 0.5.10 kernel.
 
 ## Development
 

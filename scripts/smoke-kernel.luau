@@ -4904,6 +4904,40 @@ if MODES38.remoteDebug then
 	check("remote debug: the client's logs come back as the answer", waitFor("client logs", function()
 		return answer("c1") ~= nil
 	end, 4) and decoded("c1") ~= nil and decoded("c1").entries[1].text == "hello from the client" and decoded("c1").name == "Rider")
+	do -- (scoped: the main chunk is near Luau's 200-local limit)
+		-- 0.5.10: api:clientLogs, the same ask for the framework's dev tools (no error thrown, a result table).
+		check("api:clientLogs: a non-player is refused (bad_args), nothing asked", (function()
+			local result = SMOKE.kernel:clientLogs({}, 0)
+			return result.ok == false and result.error == "bad_args"
+		end)())
+		local apiResult = nil
+		local apiFiredBefore = #firedToClient
+		task.spawn(function()
+			apiResult = SMOKE.kernel:clientLogs(rider, 3)
+		end)
+		local apiAsk = nil
+		check("api:clientLogs asks the player's kernel client on __tt/rdlogs with since", waitFor("api rdlogs ask", function()
+			for index = apiFiredBefore + 1, #firedToClient do
+				local fired = firedToClient[index]
+				if fired[1] == rider and fired[3] == "__tt/rdlogs" then
+					apiAsk = fired[4]
+					return true
+				end
+			end
+			return false
+		end, 4) and typeof(apiAsk) == "table" and apiAsk.since == 3)
+		net.OnServerEvent:Fire(rider, "*", "__tt/rdlogs", { id = apiAsk and apiAsk.id, logs = { { i = 4, t = 1, kind = "warning", text = "from the api ask" } } })
+		check("api:clientLogs returns { ok, entries }", waitFor("api client logs", function()
+			return apiResult ~= nil
+		end, 4) and apiResult.ok == true and apiResult.entries[1].text == "from the api ask" and apiResult.entries[1].kind == "warning")
+		local silentResult = nil
+		task.spawn(function()
+			silentResult = SMOKE.kernel:clientLogs(rider, 0)
+		end)
+		check("api:clientLogs: no answer -> { ok = false, error = no_reply } after the timeout", waitFor("api no reply", function()
+			return silentResult ~= nil
+		end, (Constants.RD_CLIENT_LOGS_TIMEOUT or 5) + 2) and silentResult.ok == false and string.find(silentResult.error, "no_reply", 1, true) == 1)
+	end
 	-- Not watched any more: the polling stops.
 	rd.watched = false
 	task.wait(0.6)

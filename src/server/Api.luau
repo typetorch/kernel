@@ -294,6 +294,20 @@ function Api.forEntry(entry: Script)
 		return services.reserveServer(options)
 	end
 
+	-- Kernel 0.5.10 (additive): one player's client log ring, asked from the KERNEL's client over __tt/rdlogs (the same
+	-- path as the explorer's player.logs), so it works for every player, also those whose client never loads the dev
+	-- tools. The newest entries after `since` (a log index; 0 or nil: all), oldest first, at most RD_CLIENT_LOGS_MAX
+	-- entries and RD_CLIENT_LOGS_BYTES bytes, texts cut at 600 bytes, checked field by field (the client is untrusted).
+	-- Yields until the client answers or RD_CLIENT_LOGS_TIMEOUT (5) s pass. Never throws: returns { ok = true, entries =
+	-- { { i, t, kind, text } } } or { ok = false, error }, error = "bad_args" | "not_in_server" | "no_reply: ..." |
+	-- "bad_reply: ...". No dev check and no rate limit here: the caller (the framework's dev tools) checks who asks.
+	-- Left out when the place doesn't map RemoteDebug.luau; `clientLogs` doubles as the feature test.
+	if services.clientLogs then
+		function api:clientLogs(player: Player, since: number?)
+			return services.clientLogs(player, since)
+		end
+	end
+
 	-- Kernel 0.3.8 (additive): the signed settings record (plans/20; Settings.luau). SERVER ONLY: it holds tokens (fleet,
 	-- analytics); never send any of it to a client. `settings` doubles as the feature test.
 	-- A copy of the verified settings: { seq, at, defaultBranch?, channels?, access?, fleet?, analytics?, game? }, or nil
