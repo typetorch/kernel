@@ -54,10 +54,15 @@ local deps = {
 	http = nil, -- HttpService
 	jobId = "",
 	active = false, -- a live server (JobId, not Studio)
-	-- () -> (ok, value, source): ok = false until the settings were read; value = { url, key } or { url, token } (or
-	-- JSON); source = "backend" | "fleet".
+	-- () -> (ok, value, source, secretName?): ok = false until the settings were read; value = { url, key } or
+	-- { url, token } (or JSON); source = "backend" | "fleet"; secretName (secrets store): the settings' `secrets` map
+	-- names a Secrets Store entry for this key ("backend.key" / "fleet.token").
 	readSettings = function()
-		return false, nil, nil
+		return false, nil, nil, nil
+	end,
+	-- Secrets store: (name) -> (Secret?, why?): HttpService:GetSecret in a pcall (the kernel caches it). nil: not usable.
+	getSecret = function(_name)
+		return nil, "no secrets store"
 	end,
 	status = function()
 		return {}
@@ -93,6 +98,10 @@ local settings = nil -- { url, token, host }
 local settingsError = nil
 local settingsSource = nil -- 0.4.0: "backend" | "fleet" (the settings field the URL and key came from)
 local settingsReadAt = -math.huge
+-- Secrets store: [secret name] = os.clock() when the backend refused it (401/403) while an inline key was there: the
+-- inline key is used instead for SECRET_REFUSED_HOLD seconds (a value mistyped in Creator Hub must not stop heartbeats).
+local secretRefusedAt: { [string]: number } = {}
+local SECRET_REFUSED_HOLD = 600
 
 local queue = {} -- { path, body, attempts, nextAt }, oldest first
 -- `urgent` (0.4.2): a "seq" heartbeat is due; it goes before the queue.
@@ -155,9 +164,21 @@ local function scrub(text: any, max: number): string
 	return string.sub(value, 1, max)
 end
 
+-- Secrets store names: what Roblox accepts as a secret id (alphanumeric or underscore, 1-64, not starting with a digit).
+local function secretName(name: any): string?
+	if typeof(name) == "string" and #name <= 64 and string.match(name, "^[%a_][%w_]*$") then
+		return name
+	end
+	return nil
+end
+
 -- { url, key } (0.4.0: settings.backend) or { url, token } (settings.fleet), as a table or a JSON string. The url must
 -- be https (no trailing slash kept). The key is kept as `token` here.
-local function parseSettings(value): (any?, string?)
+-- Secrets store: with `nameOf` (the settings' `secrets` map names a Secrets Store entry for this key) the Secret is
+-- preferred (`auth` = Secret "Bearer <value>", `via` = "secret"; the value is never in Luau memory, so it can't leak
+-- into a log); else, or when the store has no usable entry, the inline key (`via` = "inline"). Returns
+-- (settings?, why?, secretProblem?): secretProblem = the named secret wasn't usable (the inline key was used instead).
+local function parseSettings(value, nameOf: any?): (any?, string?, string?)
 	if typeof(value) == "string" and deps.decode then
 		local ok, decoded = pcall(deps.decode, value)
 		value = if ok then decoded else nil
@@ -170,11 +191,47 @@ local function parseSettings(value): (any?, string?)
 	if typeof(url) ~= "string" or #url > 300 or not string.match(url, "^https://[%w%.%-]+[%w:%-%./_]*$") then
 		return nil, "url must be https://host[/path]"
 	end
-	if typeof(token) ~= "string" or #token < 8 or #token > 1000 or string.find(token, "[%c%s]") then
-		return nil, "the key must be 8-1000 visible characters"
+	local inlineOk = typeof(token) == "string" and #token >= 8 and #token <= 1000 and not string.find(token, "[%c%s]")
+	local name = secretName(nameOf)
+	local auth, via, problem = nil, nil, nil
+	if nameOf ~= nil and not name then
+		problem = "the secret name isn't valid (letters, digits, _; 1-64; not starting with a digit)"
+	elseif name and inlineOk and secretRefusedAt[name] and os.clock() - secretRefusedAt[name] < SECRET_REFUSED_HOLD then
+		problem = "the backend refused it (401/403): a wrong value in the Secrets Store?"
+	elseif name then
+		local ok, secret, why = pcall(deps.getSecret, name)
+		if ok and secret ~= nil then
+			local prefixedOk, prefixed = pcall(function()
+				return secret:AddPrefix("Bearer ")
+			end)
+			if prefixedOk and prefixed ~= nil then
+				auth, via = prefixed, "secret"
+			else
+				problem = "AddPrefix failed"
+			end
+		else
+			problem = if ok then tostring(why or "not found") else "the lookup failed"
+		end
+	end
+	if not auth then
+		if not inlineOk then
+			if name then
+				return nil, `the secret "{name}" isn't usable ({string.sub(problem or "?", 1, 120)}) and there is no inline key`, problem
+			end
+			return nil, "the key must be 8-1000 visible characters"
+		end
+		auth, via = "Bearer " .. token, "inline"
 	end
 	url = string.gsub(url, "/+$", "")
-	return { url = url, token = token, host = string.match(url, "^https://([^/]+)") }, nil
+	return {
+		url = url,
+		-- The inline key, when there is one (kept for scrubbing even when the Secret is used); nil with a secret only.
+		token = if inlineOk then token else nil,
+		auth = auth, -- the Authorization header value: a string, or a Secret
+		via = via, -- "secret" | "inline"
+		secret = name,
+		host = string.match(url, "^https://([^/]+)"),
+	}, nil, problem
 end
 
 -- Takes the settings' `backend` (0.4.0; else `fleet`) from the kernel's copy in memory (no web call). Not read yet:
@@ -184,7 +241,7 @@ function Fleet.refreshSettings()
 		return
 	end
 	settingsReadAt = os.clock()
-	local ok, value, source = deps.readSettings()
+	local ok, value, source, nameOf = deps.readSettings()
 	source = if source == "fleet" then "fleet" else "backend"
 	if not ok then
 		return
@@ -197,7 +254,10 @@ function Fleet.refreshSettings()
 		end
 		return
 	end
-	local parsed, why = parseSettings(value)
+	local parsed, why, secretProblem = parseSettings(value, nameOf)
+	if secretProblem and parsed then
+		warnOnce(`secret {tostring(nameOf)}`, `[TypeTorch] backend key: the secret "{tostring(secretName(nameOf) or "?")}" isn't usable ({string.sub(secretProblem, 1, 120)}); using the inline key from settings.{source}`)
+	end
 	if not parsed then
 		if settingsState ~= "invalid" then
 			warnOnce("settings", `[TypeTorch] backend settings (settings.{source}) ignored: {why}`)
@@ -208,9 +268,13 @@ function Fleet.refreshSettings()
 		return
 	end
 	local first = settingsState ~= "ok" or settingsSource ~= source or (settings and settings.host) ~= parsed.host
+	local keyMoved = settings ~= nil and (settings.via ~= parsed.via or settings.secret ~= parsed.secret)
 	settingsState, settings, settingsError, settingsSource = "ok", parsed, nil, source
+	if first or keyMoved then
+		local from = if parsed.via == "secret" then `secret {parsed.secret}` else "inline key"
+		deps.print(`[TypeTorch] backend: {parsed.host} (settings.{source}, {from})`)
+	end
 	if first then
-		deps.print(`[TypeTorch] backend: {parsed.host} (settings.{source})`)
 		heartbeat.due = true
 		declarationsSent = nil -- 0.5.7: a new backend gets the declarations again
 	end
@@ -239,6 +303,9 @@ end
 local function hintFor(code: number?, errorText: string?): string
 	local text = errorText or ""
 	if code == 401 or code == 403 then
+		if settings and settings.via == "secret" then
+			return `the key in secret {settings.secret} is wrong (its value in the Secrets Store, Creator Hub; or its domain doesn't cover {settings.host})`
+		end
 		return if settingsSource == "fleet" then "the fleet token is wrong (settings.fleet.token: run typetorch backend setup)" else "the backend key is wrong (settings.backend.key: run typetorch backend setup)"
 	elseif code == 404 then
 		return `no fleet API at this URL (check settings.{settingsSource or "backend"}.url: typetorch backend setup)`
@@ -285,6 +352,13 @@ end
 -- 0.3.9: a request and all its retries failed (or a 401/403/404, `hold`): nothing is sent until the backoff ends.
 local function noteFailedCycle(code: number?, errorText: string?)
 	local hold = code == 401 or code == 403 or code == 404
+	-- Secrets store: the backend refused the Secret while the record still has the inline key: use that at once.
+	if (code == 401 or code == 403) and settings and settings.via == "secret" and settings.secret and typeof(settings.token) == "string" then
+		secretRefusedAt[settings.secret] = os.clock()
+		deps.warn(`[TypeTorch] fleet API {settings.host} refused the key from secret {settings.secret} ({code}): its value in the Secrets Store is wrong? Using the inline key for {SECRET_REFUSED_HOLD // 60} min`)
+		settings.auth, settings.via = "Bearer " .. settings.token, "inline"
+		return
+	end
 	local host = if settings then settings.host else "?"
 	if typeof(code) == "number" and code >= 400 and code < 500 and not hold and code ~= 429 then
 		-- Another 4xx (a body the API refused): the API is up, so no backoff; the request was dropped.
@@ -319,7 +393,7 @@ local function post(path: string, body): (boolean, boolean, number?, string?, st
 	local ok, response = pcall(deps.http.RequestAsync, deps.http, {
 		Url = current.url .. path,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. current.token },
+		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = current.auth },
 		Body = encoded,
 	})
 	if ok and typeof(response) == "table" and response.Success == true then
@@ -677,10 +751,15 @@ function Fleet.info()
 		declarationsSent = declarationsSent,
 		-- 0.5.8: the `region` heartbeats carry (game.ServerRegion), nil while unknown.
 		region = regionCode,
+		-- Secrets store: where the key came from ("secret" | "inline", nil without settings) and the secret's name. Never
+		-- the value.
+		keyFrom = settings and settings.via,
+		keySecret = settings and settings.secret,
 	}
 end
 
--- 0.4.0: the backend's { url, token (the key), host } for the other senders (Errors.luau), or nil (no usable settings,
+-- 0.4.0: the backend's { url, token (the inline key, nil with a Secret only), auth (the Authorization value: a string or
+-- a Secret; secrets store), host } for the other senders (Errors.luau), or nil (no usable settings,
 -- or not a live server). Never logged.
 function Fleet.target()
 	if not Fleet.enabled() or not settings then

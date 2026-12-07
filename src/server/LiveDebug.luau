@@ -566,7 +566,7 @@ local function flush()
 	state.inflight = true
 	deps.spawn(function()
 		stats.posts += 1
-		local headers = { ["Authorization"] = "Bearer " .. target.token, ["X-TT-Job"] = deps.jobId, ["Content-Type"] = "application/json" }
+		local headers = { ["Authorization"] = target.auth or ("Bearer " .. tostring(target.token)), ["X-TT-Job"] = deps.jobId, ["Content-Type"] = "application/json" }
 		local ok, response = pcall(deps.http.RequestAsync, deps.http, { Url = target.url .. Constants.LD_STREAMS_PATH, Method = "POST", Headers = headers, Body = body })
 		state.inflight = false
 		if ok and typeof(response) == "table" and response.Success == true then

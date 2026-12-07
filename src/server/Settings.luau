@@ -22,6 +22,11 @@
 -- SETTINGS_REFRESH_SECONDS, and right after a ping (`{ k = "settings", s = seq }` on TypeTorch/deploy) with a newer seq,
 -- at most every SETTINGS_PING_GAP seconds.
 --
+-- Secrets store: `secrets`? = { [path] = name } maps a token's path ("backend.key", "fleet.token", "analytics.token",
+-- "analytics.identityToken") to an entry of the experience's Secrets Store (HttpService:GetSecret). Readers prefer the
+-- Secret and fall back to the inline value; once every server reads the map the CLI can stop writing inline values,
+-- so a DataStore reader no longer gets them. The notify HMAC keys stay inline (a Secret can't feed an HMAC).
+--
 -- SERVER ONLY: the record holds tokens (backend, fleet, analytics). Nothing in it ever replicates; the framework gets a copy
 -- through the server API (api:settings()).
 
@@ -52,7 +57,7 @@ function Settings.configure(overrides)
 	end
 end
 
-local FIELDS = { "defaultBranch", "channels", "access", "backend", "fleet", "analytics", "game" }
+local FIELDS = { "defaultBranch", "channels", "access", "backend", "fleet", "analytics", "game", "secrets" }
 
 -- { seq, at, body (decoded), text (the body text), by = "sig" | "sigF", sig, sigF, takenAt = os.time(), unverified? }
 -- `unverified` (0.5.10): the keys changed since it was taken and it no longer verifies (Settings.recheck).
@@ -124,6 +129,20 @@ local function checkBody(text: string): (any?, string?)
 	for _, field in { "access", "backend", "fleet", "analytics", "game" } do
 		if body[field] ~= nil and typeof(body[field]) ~= "table" then
 			return nil, `{field} must be an object`
+		end
+	end
+	-- Secrets store: `secrets` = { [path] = secret name } (names only; the values live in the experience's Secrets
+	-- Store, HttpService:GetSecret). A bad map or entry is dropped, never the record: old kernels ignore the field, so
+	-- refusing the record here would blank settings that older servers accept.
+	if body.secrets ~= nil then
+		if typeof(body.secrets) ~= "table" then
+			body.secrets = nil
+		else
+			for path, name in body.secrets do
+				if typeof(path) ~= "string" or #path > 64 or typeof(name) ~= "string" or #name > 64 or not string.match(name, "^[%a_][%w_]*$") then
+					body.secrets[path] = nil
+				end
+			end
 		end
 	end
 	if body.game ~= nil then
