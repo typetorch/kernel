@@ -529,14 +529,14 @@ end
 
 -- One request (yields): (ok, status code?, body?).
 local function request(method: string, url: string, body: string?, target)
-	local headers = { ["Authorization"] = "Bearer " .. target.token, ["X-TT-Job"] = deps.jobId }
+	local headers = { ["Authorization"] = target.auth or ("Bearer " .. tostring(target.token)), ["X-TT-Job"] = deps.jobId }
 	if body then
 		headers["Content-Type"] = "application/json"
 	end
 	local ok, response = pcall(deps.http.RequestAsync, deps.http, { Url = url, Method = method, Headers = headers, Body = body })
 	if not ok then
 		local text = clean(response, 200)
-		if target.token ~= "" then
+		if typeof(target.token) == "string" and target.token ~= "" then
 			text = RemoteDebug.scrub(text, { target.token })
 		end
 		noteError(text)

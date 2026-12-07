@@ -1469,43 +1469,76 @@ local function fleetStatus()
 end
 
 
-Fleet.configure({
-	http = Budget.wrap(HttpService, "kernel", "http", "fleet"), -- 0.4.0: counted for the budget view
-	jobId = game.JobId,
-	active = game.JobId ~= "" and serverType() ~= "studio",
-	-- 0.4.0 (plans/21 C): the settings' `backend` = { url, key } first; `fleet` = { url, token } (0.3.8; before, the
-	-- ConfigService key TypeTorchFleet) only while `backend` is missing.
-	readSettings = function()
-		local ok, backend = Registry.settingsField("backend")
-		if not ok then
-			return false, nil, nil
+-- Secrets store: HttpService:GetSecret(name) in a pcall, cached per name (a found Secret for SECRET_CACHE_SECONDS, a
+-- miss for SECRET_MISS_SECONDS, so a secret added in Creator Hub is picked up without a restart). Returns (Secret?, why?).
+-- Studio play tests only see Local Secrets (File > Experience Settings > Security); Fleet doesn't run there anyway.
+-- The Secret's value never enters Luau memory: printing it gives "Secret(name)", and it can only go into a request's
+-- URL or headers.
+do -- scoped: the main chunk is near Luau's 200-local limit
+	local SECRET_CACHE_SECONDS, SECRET_MISS_SECONDS = 600, 60
+	local secretCache: { [string]: { secret: any, why: string?, at: number } } = {}
+	local function getSecret(name: string): (any, string?)
+		local cached = secretCache[name]
+		local now = os.clock()
+		if cached and now - cached.at < (if cached.secret ~= nil then SECRET_CACHE_SECONDS else SECRET_MISS_SECONDS) then
+			return cached.secret, cached.why
 		end
-		if backend ~= nil then
-			return true, backend, "backend"
+		local ok, value = pcall(HttpService.GetSecret, HttpService, name)
+		local entry = { secret = nil, why = nil, at = now }
+		if ok and value ~= nil then
+			entry.secret = value
+		else
+			-- Roblox's message ("Can't find secret with given key") names the key, never a value.
+			entry.why = string.sub(string.gsub(tostring(value), "%c", " "), 1, 120)
 		end
-		local fleetOk, fleet = Registry.settingsField("fleet")
-		return fleetOk, fleet, "fleet"
-	end,
-	status = fleetStatus,
-	-- 0.4.0: heartbeats carry the budget summary (`bu`; the backend stores it per server). 0.4.2: and `pf` (TPS since the
-	-- last heartbeat, physics FPS); memory stays in `bu.mem`.
-	heartbeatExtra = function()
-		return { bu = Budget.summary(), pf = Budget.perfWindow() }
-	end,
-	-- 0.5.8: the data center's IATA code ("IAD"; "" in Studio). Fleet.luau reads it in a pcall (older engines lack it)
-	-- and sends it as the heartbeat's `region`.
-	serverRegion = function()
-		return (game :: any).ServerRegion
-	end,
-	encode = function(value)
-		return HttpService:JSONEncode(value)
-	end,
-	decode = function(text)
-		return HttpService:JSONDecode(text)
-	end,
-	warn = warn,
-	print = print,
-})
+		secretCache[name] = entry
+		return entry.secret, entry.why
+	end
+
+	Fleet.configure({
+		http = Budget.wrap(HttpService, "kernel", "http", "fleet"), -- 0.4.0: counted for the budget view
+		jobId = game.JobId,
+		active = game.JobId ~= "" and serverType() ~= "studio",
+		-- 0.4.0 (plans/21 C): the settings' `backend` = { url, key } first; `fleet` = { url, token } (0.3.8; before, the
+		-- ConfigService key TypeTorchFleet) only while `backend` is missing.
+		-- Secrets store: the settings' `secrets` map (names only, never values) may name a Secrets Store entry for the key:
+		-- secrets["backend.key"] for `backend`, secrets["fleet.token"] for `fleet` (each value is opaque: only where it is
+		-- stored changes).
+		readSettings = function()
+			local ok, backend = Registry.settingsField("backend")
+			if not ok then
+				return false, nil, nil, nil
+			end
+			local _, secrets = Registry.settingsField("secrets")
+			local names = if typeof(secrets) == "table" then secrets else {}
+			if backend ~= nil then
+				return true, backend, "backend", names["backend.key"]
+			end
+			local fleetOk, fleet = Registry.settingsField("fleet")
+			return fleetOk, fleet, "fleet", names["fleet.token"]
+		end,
+		getSecret = getSecret,
+		status = fleetStatus,
+		-- 0.4.0: heartbeats carry the budget summary (`bu`; the backend stores it per server). 0.4.2: and `pf` (TPS since the
+		-- last heartbeat, physics FPS); memory stays in `bu.mem`.
+		heartbeatExtra = function()
+			return { bu = Budget.summary(), pf = Budget.perfWindow() }
+		end,
+		-- 0.5.8: the data center's IATA code ("IAD"; "" in Studio). Fleet.luau reads it in a pcall (older engines lack it)
+		-- and sends it as the heartbeat's `region`.
+		serverRegion = function()
+			return (game :: any).ServerRegion
+		end,
+		encode = function(value)
+			return HttpService:JSONEncode(value)
+		end,
+		decode = function(text)
+			return HttpService:JSONDecode(text)
+		end,
+		warn = warn,
+		print = print,
+	})
+end
 
 -- 0.4.0 (plans/21 C): the budget view and the error reports (see the requires at the top). Errors go to the same
 -- backend as the heartbeats (Fleet.target(): settings.backend, else settings.fleet); clients forward theirs on
@@ -1782,8 +1815,10 @@ swapTo = function(head, reason: string, by: number?, announced: boolean?)
 	print("[TypeTorch] swap " .. HttpService:JSONEncode(report))
 	pcall(Bundle.noteSwap, { report = report, seq = head.seq, by = by, at = os.time() }) -- 0.5.3: deploy.reports
 	Fleet.heartbeat("swap")
+	-- 0.5.10 (audit C5): one thread per player: a dev check that waits on a web call never holds up the swap's tail
+	-- (health check, reports, the queued head).
 	for _, player in Players:GetPlayers() do
-		sendDevStatus(player)
+		task.spawn(sendDevStatus, player)
 	end
 	if report.ok then
 		local generation = current
@@ -2969,6 +3004,11 @@ local function switchBranch(player: Player?, branch: string)
 	if not head then
 		return { ok = false, error = `no {if requiresSignatures(branch) then "signed " else ""}artifact on branch {branch}` }
 	end
+	-- 0.5.10 (audit C2): wait for a swap in flight (bounded) so this one runs now, not queued with its outcome lost.
+	local lockDeadline = os.clock() + 30
+	while (busy or restoring) and os.clock() < lockDeadline do
+		task.wait(0.1)
+	end
 	if kind ~= "studio" then
 		local saved, err = Registry.setPrivateBranch(game.PrivateServerId, branch, if player then player.UserId else 0)
 		if not saved then
@@ -3025,6 +3065,12 @@ ownerSwitch = function(player: Player, request)
 		local head = if devRules then Registry.branchHead(branch) else signedHead(branch)
 		if not head or typeof(head.assetId) ~= "number" then
 			return { ok = false, error = `no {if devRules then "" else "signed "}build on {branch}` }
+		end
+		-- 0.5.10 (audit C2): wait for a swap in flight (bounded): a queued swap's outcome is lost, and this server would
+		-- keep the new branch's rules over the old build if it later failed.
+		local lockDeadline = os.clock() + 30
+		while (busy or restoring) and os.clock() < lockDeadline do
+			task.wait(0.1)
 		end
 		local old = { myBranch, appliedSeq, ownerBranch, lastSwitch }
 		ownerBranch = if devRules then branch else nil
@@ -3807,7 +3853,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			RemoteDebug.collectSecrets(Registry.settings.copy(), list)
 			RemoteDebug.collectSecrets(Api.persistPeek("remoteClaude"), list, 5, true)
 			local target = Fleet.target and Fleet.target()
-			if target then
+			if target and typeof(target.token) == "string" then
 				table.insert(list, target.token)
 			end
 			table.sort(list, function(a, b)
@@ -4076,6 +4122,9 @@ Players.PlayerAdded:Connect(function(player)
 end)
 Players.PlayerRemoving:Connect(function(player)
 	lastDev[player] = nil
+	if Access.forget then
+		Access.forget(player.UserId) -- 0.5.10 (audit C6)
+	end
 	Fleet.heartbeat("players")
 	Bundle.playerRemoving(player, clientStatus[player]) -- 0.5.3: kept BUNDLE_LEFT_SECONDS with their client status
 	clientStatus[player] = nil
@@ -4093,6 +4142,21 @@ local keysRead = false
 task.spawn(function()
 	Signing.refresh("boot")
 	keysRead = true
+	-- 0.5.10 (audit C7): a failed boot read is retried after 5, 15, 30 and 60 s (it used to wait for the 10-minute
+	-- periodic read, with only the fallback key meanwhile).
+	for _, delay in { 5, 15, 30, 60 } do
+		if Signing.loaded() or closing then
+			break
+		end
+		task.wait(delay)
+		local read, changed = Signing.refresh("boot")
+		if not read then
+			break -- no key asset configured
+		end
+		if changed then
+			followHead("poll", true)
+		end
+	end
 end)
 -- 0.5.10 (audit S1): the settings read waits for the key asset too (up to just before KEYS_BOOT_WAIT, inside the same
 -- boot gate), and the copy held is re-checked whenever the keys change, so a record signed only by a fallback key the
@@ -4224,9 +4288,17 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			bundleDone = true
 		end)
 		-- The fleet API hears a clean close (not a lost server), in parallel with the generation's handler.
-		task.spawn(Fleet.closing, 3)
+		-- 0.5.10 (audit C4): both are waited for below (within the close deadline), or Roblox ends their requests.
+		local fleetDone, errorsDone = false, false
+		task.spawn(function()
+			pcall(Fleet.closing, 3)
+			fleetDone = true
+		end)
 		-- 0.4.0: the last error reports go out too.
-		task.spawn(Errors.closing)
+		task.spawn(function()
+			pcall(Errors.closing)
+			errorsDone = true
+		end)
 		-- 0.5.0: no new remote debug polls (0.5.7: and no stream posts).
 		RemoteDebug.close()
 		LiveDebug.close()
@@ -4260,6 +4332,10 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			end
 		end
 		while not bundleDone and os.clock() < closeStarted + Constants.CLOSE_DEADLINE do
+			task.wait()
+		end
+		local telemetryDeadline = closeStarted + math.min(4, Constants.CLOSE_DEADLINE)
+		while not (fleetDone and errorsDone) and os.clock() < telemetryDeadline do
 			task.wait()
 		end
 	end

@@ -622,6 +622,18 @@ function Registry.saveHead(branch: string, head, deployments: { any }?)
 		if memoryOk and not won then
 			return
 		end
+		-- 0.5.10 (audit C3): MemoryStore down means no winner, so every server that heard the deploy gets here at once.
+		-- Spread them out and skip the writes when the durable copy already has this head (the CLI writes it, and so
+		-- does the first server through), so a fleet doesn't hit the two hot keys together.
+		if not memoryOk then
+			task.wait(math.random() * (Constants.DURABLE_FALLBACK_JITTER or 15))
+			local readOk, existing = pcall(function()
+				return getStore():GetAsync(HEADS_KEY)
+			end)
+			if readOk and typeof(existing) == "table" and not replaces(existing[branch], head, branch) then
+				return
+			end
+		end
 		durably(function()
 			getStore():UpdateAsync(HEADS_KEY, function(existing)
 				local heads = if typeof(existing) == "table" then existing else {}

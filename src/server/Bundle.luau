@@ -769,7 +769,7 @@ local function post(text: string): (boolean, number?, string?)
 	local request = {
 		Url = target.url .. Constants.BUNDLE_PATH,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. target.token },
+		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = target.auth or ("Bearer " .. tostring(target.token)) },
 		Body = text,
 	}
 	if deps.gzip and #text > 1024 then
