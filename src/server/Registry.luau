@@ -35,6 +35,7 @@
 -- JSON and `BootAssetId` attributes (stand-ins for a ConfigService registry Studio couldn't read) are gone.
 
 local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
 local Constants = require(game:GetService("ReplicatedStorage"):WaitForChild("TypeTorchKernelShared"):WaitForChild("Constants"))
 
 -- 0.3.8: the signed settings. A place project that lists the kernel's files one by one and doesn't map Settings.luau yet
@@ -253,7 +254,8 @@ local function isHead(value): boolean
 end
 
 -- 0.3: trust(branch, head) -> "trusted" (a signed prod head), "untrusted" (an unsigned head on a prod branch) or nil
--- (no opinion: dev branches). Installed by the kernel (Signing). A trusted head is never replaced by one that isn't,
+-- (no opinion: dev branches). Installed by the kernel (Signing). 0.5.10: with `listing` (a deployment entry to list), a
+-- signed entry of any channel counts as trusted (it is history, not something to run). A trusted head is never replaced by one that isn't,
 -- whatever its seq, so a forged high-seq head (game code can write these stores) can't push a signed one out.
 local trust: ((string, any) -> string?)? = nil
 
@@ -261,11 +263,11 @@ function Registry.setTrust(fn: (string, any) -> string?)
 	trust = fn
 end
 
-local function trustOf(branch: string?, head): string?
+local function trustOf(branch: string?, head, listing: boolean?): string?
 	if not trust or branch == nil or not isHead(head) then
 		return nil
 	end
-	local ok, verdict = pcall(trust, branch, head)
+	local ok, verdict = pcall(trust, branch, head, listing)
 	return if ok then verdict else nil
 end
 
@@ -581,6 +583,17 @@ end
 -- costs one durable write of each however many servers hear it. MemoryStore down: every server writes them itself.
 function Registry.saveHead(branch: string, head, deployments: { any }?)
 	if deployments then
+		-- 0.5.10 (audit S5): an unsigned entry of a prod branch is never listed (anything in the universe can publish a
+		-- deploy message; forged high-seq entries would push the real history out of the capped list).
+		local kept = {}
+		for _, entry in deployments do
+			if trustOf(if typeof(entry) == "table" and typeof(entry.branch) == "string" then entry.branch else branch, entry, true) ~= "untrusted" then
+				table.insert(kept, entry)
+			end
+		end
+		deployments = if #kept > 0 then kept else nil
+	end
+	if deployments then
 		Registry.recordDeployments(deployments, false) -- this server's copy now; the durable list below, winner only
 	end
 	local current = storedHeads[branch]
@@ -609,6 +622,18 @@ function Registry.saveHead(branch: string, head, deployments: { any }?)
 		-- Lost the race: the winner writes the durable copies. MemoryStore down: write them ourselves.
 		if memoryOk and not won then
 			return
+		end
+		-- 0.5.10 (audit C3): MemoryStore down means no winner, so every server that heard the deploy gets here at once.
+		-- Spread them out and skip the writes when the durable copy already has this head (the CLI writes it, and so
+		-- does the first server through), so a fleet doesn't hit the two hot keys together.
+		if not memoryOk then
+			task.wait(math.random() * (Constants.DURABLE_FALLBACK_JITTER or 15))
+			local readOk, existing = pcall(function()
+				return getStore():GetAsync(HEADS_KEY)
+			end)
+			if readOk and typeof(existing) == "table" and not replaces(existing[branch], head, branch) then
+				return
+			end
 		end
 		durably(function()
 			getStore():UpdateAsync(HEADS_KEY, function(existing)
@@ -755,9 +780,13 @@ end
 
 -- In-game DataStore (game-written data) ---------------------------------------------------------------------------
 
--- A private or reserved server's stored choice: { branch, setBy, setAt, pin?, code? } or nil; (nil, error) when the read
--- failed. `code` (0.3.2) is a reserved server's access code (newServer and the framework's Migrate store it).
-function Registry.privateOverride(privateServerId: string): (any, string?)
+-- A private or reserved server's stored choice: { branch, setBy, setAt, pin?, code?, mac?, macv? } or nil; (nil, error)
+-- when the read failed. `code` (0.3.2) is a reserved server's access code (newServer and the framework's Migrate store
+-- it). `macState` (audit S2.1) says whether the record's mac verifies for this id (checked on the record as read, before
+-- any field is dropped below) by `check(record, id)`, which the kernel passes (it holds the key; game code can require
+-- this module, so nothing here keeps it): "ok", "bad", "missing", "nokey" (the place has no key), "malformed" (an
+-- unusable key), or "unchecked" (no `check` given: treated like a failed check).
+function Registry.privateOverride(privateServerId: string, check: ((any, string) -> string)?): (any, string?)
 	local ok, value = pcall(function()
 		return getStore():GetAsync("private/" .. privateServerId)
 	end)
@@ -767,6 +796,12 @@ function Registry.privateOverride(privateServerId: string): (any, string?)
 	if typeof(value) ~= "table" or typeof(value.branch) ~= "string" then
 		return nil, nil
 	end
+	local state = "unchecked"
+	if check then
+		local checked, result = pcall(check, value, privateServerId)
+		state = if checked and typeof(result) == "string" then result else "bad"
+	end
+	value.macState = state
 	if typeof(value.pin) ~= "table" or typeof(value.pin.assetId) ~= "number" then
 		value.pin = nil
 	end
@@ -783,16 +818,24 @@ end
 
 -- `pin` (optional) makes the server boot that artifact instead of the branch head; see the header. `code` (0.3.2,
 -- optional): the reserved server's access code (newServer); a record's existing code is kept when none is given.
-function Registry.setPrivateBranch(privateServerId: string, branch: string, userId: number, pin: any?, code: string?): (boolean, string?)
+-- `mac` (audit S2.1, the kernel's): (id, branch, pin, code) -> hex?; the record carries `mac` + `macv` when it gives one.
+function Registry.setPrivateBranch(privateServerId: string, branch: string, userId: number, pin: any?, code: string?, mac: ((string, string, any, string?) -> string?)?): (boolean, string?)
 	local ok, err = pcall(function()
+		-- The pin as the DataStore will hand it back (its JSON round trip), so the reader MACs exactly what was MACed here.
+		local stored = if pin ~= nil then HttpService:JSONDecode(HttpService:JSONEncode(pin)) else nil
 		getStore():UpdateAsync("private/" .. privateServerId, function(existing)
 			local keep = if typeof(existing) == "table" and typeof(existing.code) == "string" then existing.code else nil
+			local finalCode = code or keep
+			local macText = if mac then mac(privateServerId, branch, stored, finalCode) else nil
 			return {
 				branch = branch,
 				setBy = userId,
 				setAt = DateTime.now():ToIsoDate(),
-				pin = pin,
-				code = code or keep,
+				pin = stored,
+				code = finalCode,
+				-- Audit S2.1: absent when the place has no PrivateRecordKey (the reader then keeps the old trust).
+				mac = macText,
+				macv = if macText then 1 else nil,
 			}
 		end)
 	end)

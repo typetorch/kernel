@@ -48,6 +48,9 @@ return {
 	-- A prod server waits at most this long (from the kernel start) for the key asset before it checks signatures;
 	-- after that the fallback key decides until the key asset loads (the strict rule, unchanged). 0.3.0: 10.
 	KEYS_BOOT_WAIT = 3,
+	-- 0.5.10 (audit C3): MemoryStore down during a deploy: each server waits up to this long (random) before its durable
+	-- heads/deployments write, and skips it when the durable copy already has the head.
+	DURABLE_FALLBACK_JITTER = 15,
 	-- A player-owned private server's owner dev check (web calls) at boot; slower: the default branch, then re-checked.
 	BOOT_OWNER_CHECK = 2,
 	-- Boot attempts (while nothing has run yet, within BOOT_BUDGET): LoadAsset at most BOOT_LOAD_TIMEOUT and ready() at
@@ -327,6 +330,8 @@ return {
 	-- Clients: one batch per ERRORS_CLIENT_GAP s at most, ERRORS_CLIENT_BATCH entries each (the server takes one per
 	-- ERRORS_CLIENT_SERVER_GAP s per player and drops the rest, counted); a client's count per entry is capped.
 	ERRORS_CLIENT_GAP = 10,
+	-- 0.5.10 (audit S7): client start reports (__tt/client) taken per player per minute; the rest are dropped.
+	CLIENT_REPORTS_PER_MINUTE = 20,
 	ERRORS_CLIENT_SERVER_GAP = 5,
 	ERRORS_CLIENT_BATCH = 10,
 	ERRORS_CLIENT_COUNT_MAX = 1000,

@@ -821,7 +821,11 @@ local function follow()
 		holdScreen.running = ok
 		holdScreen.mine = if ok then nil elseif retried then "load" else holdScreen.mine
 		holdScreen.refresh()
-		if current == nil or current.name == root:GetAttribute("ActiveGeneration") then
+		-- 0.5.10 (audit C1): done when the running generation is the wanted one, or when the start failed and the server
+		-- still wants that same generation (it re-sends the client code). If the server moved on meanwhile (a rollback, a
+		-- second swap), loop and start the new one: breaking on `current == nil` alone left this client running nothing.
+		local active = root:GetAttribute("ActiveGeneration")
+		if (current ~= nil and current.name == active) or (current == nil and active == wanted) then
 			break
 		end
 	end

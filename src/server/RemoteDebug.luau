@@ -158,7 +158,8 @@ local function jsonForms(text: string): { string }
 	local plain = string.gsub(text, '[\\"]', function(char)
 		return "\\" .. char
 	end)
-	local slashed = string.gsub(plain, "/", "\/")
+	-- 0.5.10 (audit S8): "\\/" (a backslash, then the slash); "\/" is just "/" in Luau, so escaped slashes slipped by.
+	local slashed = string.gsub(plain, "/", "\\/")
 	return { plain, slashed }
 end
 
@@ -216,6 +217,10 @@ local LOG_KINDS = { output = true, info = true, warning = true, error = true }
 local nextLogsId = 0
 local pendingLogs: { [number]: { player: Player, done: boolean, logs: any, deadline: number } } = {}
 
+local function finite(value: any): boolean
+	return typeof(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
 -- A client's reply, checked field by field (it comes from an untrusted client): at most RD_CLIENT_LOGS_MAX entries and
 -- RD_CLIENT_LOGS_BYTES bytes, the newest kept, oldest first.
 function RemoteDebug.cleanLogs(value: any)
@@ -229,7 +234,8 @@ function RemoteDebug.cleanLogs(value: any)
 		if count > 1000 then
 			break
 		end
-		if typeof(raw) == "table" and typeof(raw.i) == "number" and typeof(raw.t) == "number" and typeof(raw.text) == "string" then
+		-- 0.5.10 (audit S9): finite numbers only (a NaN index breaks table.sort below: "invalid order function").
+		if typeof(raw) == "table" and finite(raw.i) and finite(raw.t) and typeof(raw.text) == "string" then
 			table.insert(entries, { i = raw.i, t = raw.t, kind = if LOG_KINDS[raw.kind] then raw.kind else "output", text = string.sub(raw.text, 1, 600) })
 		end
 	end
@@ -540,14 +546,14 @@ end
 
 -- One request (yields): (ok, status code?, body?).
 local function request(method: string, url: string, body: string?, target)
-	local headers = { ["Authorization"] = "Bearer " .. target.token, ["X-TT-Job"] = deps.jobId }
+	local headers = { ["Authorization"] = target.auth or ("Bearer " .. tostring(target.token)), ["X-TT-Job"] = deps.jobId }
 	if body then
 		headers["Content-Type"] = "application/json"
 	end
 	local ok, response = pcall(deps.http.RequestAsync, deps.http, { Url = url, Method = method, Headers = headers, Body = body })
 	if not ok then
 		local text = clean(response, 200)
-		if target.token ~= "" then
+		if typeof(target.token) == "string" and target.token ~= "" then
 			text = RemoteDebug.scrub(text, { target.token })
 		end
 		noteError(text)

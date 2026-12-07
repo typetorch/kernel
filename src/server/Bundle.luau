@@ -608,11 +608,21 @@ function Bundle.scrub(text: string, secrets: { string }): (string, number)
 		end)
 		local forms = { secret, escaped, (string.gsub(escaped, "/", "\\/")) }
 		for _, form in forms do
+			if #form == 0 then
+				continue
+			end
+			-- 0.5.10 (audit S8): like RemoteDebug.scrub, any piece of a secret at least 12 characters long (or the whole
+			-- of a shorter one) goes too: a log or error line cut at its cap may hold only the start of a key.
+			local prefix = string.sub(form, 1, math.min(#form, 12))
 			local from = 1
 			while true do
-				local first, last = string.find(text, form, from, true)
+				local first = string.find(text, prefix, from, true)
 				if not first then
 					break
+				end
+				local last = first + #prefix - 1
+				while last - first + 1 < #form and string.sub(text, last + 1, last + 1) == string.sub(form, last - first + 2, last - first + 2) do
+					last += 1
 				end
 				text = string.sub(text, 1, first - 1) .. "<key>" .. string.sub(text, last + 1)
 				count += 1
@@ -759,7 +769,7 @@ local function post(text: string): (boolean, number?, string?)
 	local request = {
 		Url = target.url .. Constants.BUNDLE_PATH,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. target.token },
+		Headers = { ["Content-Type"] = "application/json", ["Authorization"] = target.auth or ("Bearer " .. tostring(target.token)) },
 		Body = text,
 	}
 	if deps.gzip and #text > 1024 then
