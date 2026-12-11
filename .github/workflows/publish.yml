@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Lune
         run: |
           set -euo pipefail
@@ -32,7 +32,7 @@ jobs:
           unzip -oq "$RUNNER_TEMP/lune.zip" -d "$RUNNER_TEMP/tools"
           chmod +x "$RUNNER_TEMP/tools/lune"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
