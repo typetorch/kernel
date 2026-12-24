@@ -31,7 +31,8 @@ Twin.PART_LIMIT = 4 * 1024 * 1024 -- SerializeValue's per-value limit (strings, 
 Twin.TOTAL_LIMIT = 24 * 1024 * 1024 -- the whole container (compressed): about 8 Game Server tasks each way
 Twin.MAX_ENTRIES = 250000
 Twin.MAX_DEPTH = 90
-Twin.MAX_NOTES = 200
+Twin.MAX_NOTES = 200 -- per cleaned value
+Twin.MAX_HEADER_NOTES = 1000 -- in all (at most ~500 KB of header)
 Twin.CHUNK = 1024 * 1024 -- base64 characters per box reply / request (attributes carry 3 MB, checked live)
 Twin.HOLD_SECONDS = 10 * 60 -- a capture stays readable this long, then it is dropped
 Twin.REDACTED = "<redacted>"
@@ -81,8 +82,20 @@ end
 -- `text` with every secret (8+ characters) replaced by REDACTED, and at most `limit` characters (game-made text: notes,
 -- hook errors, part names). Plain find, no patterns.
 function Twin.redactText(text: any, secrets: { string }?, limit: number?): string
-	local out = tostring(text)
-	for _, secret in secrets or {} do
+	local okText, out = pcall(tostring, text) -- a game __tostring may throw
+	if not okText then
+		return "(text that can't be shown)"
+	end
+	-- Longest first: a secret that holds another one is replaced whole. Clip first (to the limit plus the longest
+	-- secret, so a secret across the cut is still found): a huge note costs little.
+	local sorted = table.clone(secrets or {})
+	table.sort(sorted, function(a, b)
+		return #a > #b
+	end)
+	if limit and sorted[1] and #out > limit + #sorted[1] then
+		out = string.sub(out, 1, limit + #sorted[1])
+	end
+	for _, secret in sorted do
 		if #secret >= 8 then
 			local parts = {}
 			local from = 1
@@ -252,6 +265,11 @@ function Twin.encode(parts: { any }, meta: any, notes: { string }, codec, secret
 		end
 	end
 	-- Notes quote game-made text (errors, key names): no secret leaves in them either.
+	if #header.notes > Twin.MAX_HEADER_NOTES then
+		local cut = #header.notes - Twin.MAX_HEADER_NOTES
+		header.notes = table.move(header.notes, 1, Twin.MAX_HEADER_NOTES, 1, {})
+		table.insert(header.notes, `({cut} more notes cut)`)
+	end
 	for index, text in header.notes do
 		header.notes[index] = Twin.redactText(text, secrets, 500)
 	end

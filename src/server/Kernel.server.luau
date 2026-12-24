@@ -102,7 +102,6 @@ local MessagingService = game:GetService("MessagingService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local ServerScriptService = game:GetService("ServerScriptService")
 local ServerStorage = game:GetService("ServerStorage")
 local Stats = game:GetService("Stats")
 local TeleportService = game:GetService("TeleportService")
@@ -448,7 +447,7 @@ end
 Fallback.configure({ replicatedRoot = replicatedRoot })
 replicatedRoot.Parent = ReplicatedStorage
 local clientGenerations = folder(replicatedRoot, "Generations")
-local entries = folder(ServerScriptService, "TypeTorchEntries")
+local entries = folder(game:GetService("ServerScriptService"), "TypeTorchEntries") -- (no local: the chunk is at Luau's 200-local limit)
 Transport.start(replicatedRoot)
 
 local startedAt = os.time()
@@ -457,6 +456,8 @@ local generationCount = 0
 local busy = false
 local pendingHead = nil -- latest head requested while a swap was running
 local appliedSeq = -1 -- registry seq this server last moved to; server-local rollbacks don't change it
+-- 0.5.13: a twin (typetorch twin, plans/41) runs the snapshot's build only: no head retry, no last-known-good swap.
+local twinServer = false
 local history = {} -- successful generations, oldest first
 local lastMessage = nil
 local registryError = nil
@@ -2707,6 +2708,10 @@ restoreLastKnownGood = function(exclude: number?, why: string, options)
 	if restoring or closing then
 		return nil
 	end
+	if twinServer then
+		warn(`[TypeTorch] the twin's build failed ({why}); a twin runs the snapshot's build only, no rollback`)
+		return nil
+	end
 	if localMode then
 		warn(`[TypeTorch] the local payload failed ({why}); fix it, then Stop + Play or Reload`)
 		return nil -- Studio local payload: never swapped for an uploaded artifact
@@ -2759,6 +2764,12 @@ healthRollback = function(generation, why: string)
 		task.wait(0.1)
 	end
 	if generation ~= current or generation.rolledBack or closing then
+		return
+	end
+	if twinServer then
+		-- A twin replays a bug: the build keeps running, and nothing (failure marks, outcomes) reaches the place's records.
+		generation.rolledBack = true
+		warn(`[TypeTorch] {generation.name} failed its health check on a twin ({why}); it keeps running (no rollback)`)
 		return
 	end
 	generation.rolledBack = true
@@ -4517,6 +4528,7 @@ do
 			twinTicket = { a = data.a, x = data.x, upload = Twin.newUpload(data.l, data.h) }
 			-- A twin keeps the snapshot's build: no deploy is ever "newer" than this seq (finite, so status JSON stays valid).
 			appliedSeq = TWIN_SEQ
+			twinServer = true
 			-- Like a rehearsal: the twin's events and fleet reports never reach the backend as the place's.
 			Registry.muteEvents()
 			pcall(Fleet.closing, 2)
@@ -4619,12 +4631,12 @@ do
 						local hooks, count = {}, 0
 						for name, entry in answer do
 							count += 1
-							if count > 100 then
+							if count > 50 then
 								break
 							end
-							hooks[Twin.redactText(name, secrets, 100)] = {
+							hooks[Twin.redactText(name, secrets, 80)] = {
 								ok = typeof(entry) == "table" and entry.ok == true,
-								error = if typeof(entry) == "table" and entry.error ~= nil then Twin.redactText(entry.error, secrets, 300) else nil,
+								error = if typeof(entry) == "table" and entry.error ~= nil then Twin.redactText(entry.error, secrets, 200) else nil,
 							}
 						end
 						result.hooks = hooks
@@ -4667,7 +4679,15 @@ do
 		end
 
 		return {
-			handle = twinHandle,
+			-- Every twin reply's error is redacted: it can quote game-made text (an onInit error, a hook's message).
+			handle = function(action: string, args)
+				local ok, result = pcall(twinHandle, action, args)
+				local reply = if ok and typeof(result) == "table" then result else { ok = false, error = result }
+				if reply.error ~= nil and Twin then
+					reply.error = Twin.redactText(reply.error, twinSecrets(), 500)
+				end
+				return reply
+			end,
 			active = function()
 				return twinTicket ~= nil
 			end,
@@ -4775,46 +4795,56 @@ do
 		box:SetAttribute("Kernel", Constants.KERNEL_VERSION)
 		-- 0.5.13: a twinPut request and a twinRead reply carry Twin.CHUNK base64 characters; JSON may escape "/" as
 		-- "\/", so allow twice that (still under the 3 MB attributes checked live).
-		local BOX_LIMIT = 2 * 1024 * 1024 + 8192
-		local HANDLING_LIMIT = 180 -- seconds: a request (a hook that never returns) can't hold the box longer
-		local handlingSince: number? = nil
+		-- One table (the kernel chunk is near Luau's 200-local limit).
+		local boxState: any = { limit = 2 * 1024 * 1024 + 8192, handlingLimit = 180, handlingSince = nil, requests = 0 }
+		-- handlingLimit: seconds a request (a hook that never returns) can hold the box
+		-- Clears Request and Reply `seconds` from now unless another request came meanwhile (a counter, so the closure
+		-- holds no copy of a 2 MiB chunk).
+		function boxState.clearAfter(seconds: number)
+			local mine = boxState.requests
+			task.delay(seconds, function()
+				if boxState.requests == mine then
+					box:SetAttribute("Reply", nil)
+					box:SetAttribute("Request", nil)
+				end
+			end)
+		end
 		box:GetAttributeChangedSignal("Request"):Connect(function()
 			local raw = box:GetAttribute("Request")
-			if typeof(raw) ~= "string" or #raw > BOX_LIMIT then
+			if typeof(raw) ~= "string" then
+				return
+			end
+			boxState.requests += 1
+			if #raw > boxState.limit then
+				boxState.clearAfter(30)
 				return
 			end
 			local decoded, request = pcall(HttpService.JSONDecode, HttpService, raw)
 			if not decoded or typeof(request) ~= "table" or (typeof(request.id) ~= "string" and typeof(request.id) ~= "number") then
 				return
 			end
-			if handlingSince and os.clock() - handlingSince < HANDLING_LIMIT then
+			if boxState.handlingSince and os.clock() - boxState.handlingSince < boxState.handlingLimit then
 				box:SetAttribute("Reply", HttpService:JSONEncode({ id = request.id, ok = false, error = "busy with another request" }))
+				boxState.clearAfter(30) -- a refused twinPut's chunk doesn't stay in Request either
 				return
 			end
 			local mine = os.clock()
-			handlingSince = mine
+			boxState.handlingSince = mine
 			task.spawn(function()
 				local ok, result = pcall(handle, request.action, request.args)
-				if handlingSince == mine then
-					handlingSince = nil
+				if boxState.handlingSince == mine then
+					boxState.handlingSince = nil
 				end
 				local reply = if ok and typeof(result) == "table" then result else { ok = false, error = tostring(result) }
 				reply.id = request.id
 				local encoded, text = pcall(HttpService.JSONEncode, HttpService, reply)
-				if not encoded or #text > (if request.action == "twinRead" then BOX_LIMIT else 50000) then
+				if not encoded or #text > (if request.action == "twinRead" then boxState.limit else 50000) then
 					text = HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable or too large" })
 				end
 				pcall(box.SetAttribute, box, "Reply", text)
 				if typeof(request.action) == "string" and string.sub(request.action, 1, 4) == "twin" then
 					-- A twin chunk (player data) doesn't stay in the attributes: the task reads it at once.
-					task.delay(30, function()
-						if box:GetAttribute("Reply") == text then
-							box:SetAttribute("Reply", nil)
-						end
-						if box:GetAttribute("Request") == raw then
-							box:SetAttribute("Request", nil)
-						end
-					end)
+					boxState.clearAfter(30)
 				end
 			end)
 		end)
@@ -5326,7 +5356,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			if not myBranch or localMode or closing then
 				return nil
 			end
-			if workspace:GetAttribute("TypeTorchTwin") == true then
+			if twinServer then
 				return nil -- a twin runs the snapshot's build only (plans/41); never the branch head over its restored store
 			end
 			Registry.refreshStoredHead(myBranch, 0)

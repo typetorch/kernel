@@ -207,6 +207,9 @@ end
 check("remoteClaude never captured", Twin.skipPersistKey("remoteClaude"))
 check("kernel keys never captured", Twin.skipPersistKey("__typetorchRehearsal"))
 check("redactText replaces every secret occurrence and clips", Twin.redactText("a SECRET-12345 b SECRET-12345", { "SECRET-12345" }) == "a <redacted> b <redacted>" and Twin.redactText(string.rep("x", 20), {}, 5) == "xxxxx...")
+check("redactText: a secret that holds another is replaced whole (longest first)", Twin.redactText("t=LONG-SECRET-12345-TAIL", { "SECRET-12345", "LONG-SECRET-12345-TAIL" }) == "t=<redacted>")
+check("redactText: a secret across the clip is still caught", Twin.redactText("abcSECRET-12345", { "SECRET-12345" }, 5) == "abc<r...")
+check("redactText: a __tostring that throws doesn't break it", Twin.redactText(setmetatable({}, { __tostring = function() error("no") end })) == "(text that can't be shown)")
 check("redactText ignores short secrets (under 8 characters)", Twin.redactText("abc", { "abc" }) == "abc")
 do
 	local cleaned, cleanNotes = Twin.clean({ b = buffer.fromstring("key=SECRET-12345;") }, { "SECRET-12345" })
@@ -294,6 +297,9 @@ do
 	Twin.expire("cap-4")
 	check("expire: the capture is gone, unread", not Twin.read("cap-4", 0, 1).ok)
 	local _, redactedHeader = Twin.encode({}, { jobId = "j" }, { "hook:X: its snapshot failed (token SECRET-12345)" }, codec, { "SECRET-12345" })
+	local many = table.create(Twin.MAX_HEADER_NOTES + 5, "a note")
+	local _, cappedHeader = Twin.encode({}, { jobId = "j" }, many, codec)
+	check("encode: the notes are capped in all", #cappedHeader.notes == Twin.MAX_HEADER_NOTES + 1 and cappedHeader.notes[#cappedHeader.notes] == "(5 more notes cut)")
 	check("encode: notes are redacted", redactedHeader.notes[1] == "hook:X: its snapshot failed (token <redacted>)")
 	Twin.CHUNK = chunk
 end
