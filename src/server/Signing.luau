@@ -35,6 +35,7 @@ local DEPLOY_TAG = "tt1"
 local PIN_TAG = "tt1pin"
 local SETTINGS_TAG = "tt1settings"
 local REHEARSAL_TAG = "tt1rehearsal"
+local TWIN_TAG = "tt1twin"
 
 -- Minimum seconds between two key asset reads, by reason. Rekey hints are unsigned (anyone in the universe can send
 -- one) and failed signatures can be provoked, so both are rate-limited; a hint inside the window is not lost (the
@@ -672,6 +673,37 @@ end
 
 function Signing.verifyRehearsal(data): (boolean, string?, string?)
 	local canonical, why = Signing.rehearsalCanonical(data)
+	if not canonical then
+		return false, why, nil
+	end
+	return Signing.verify(canonical, data.sig, data.sigF)
+end
+
+-- 0.5.13: the signed string of a twin ticket ({o, j, a, h, l, x, n}): the order ("capture" on the source server,
+-- "restore" on the twin), the server's JobId, the build the twin loads (asset id; 0 for a capture), the snapshot's
+-- SHA-256 (lowercase hex; "" for a capture), its upload length in base64 characters (0 for a capture), the expiry (unix
+-- seconds) and a one-time nonce. tt1twin \n o \n j \n a \n h \n l \n x \n n.
+function Signing.twinCanonical(fields): (string?, string?)
+	local o, j, a, h, l, x, n = plain(fields.o), plain(fields.j), decimal(fields.a), plain(fields.h), decimal(fields.l), decimal(fields.x), plain(fields.n)
+	if not (o and j and a and h and l and x and n) or j == "" or n == "" then
+		return nil, "missing or bad signed field (o, j, a, h, l, x, n)"
+	end
+	if o == "capture" then
+		if a ~= "0" or h ~= "" or l ~= "0" then
+			return nil, "a capture ticket names no build or snapshot"
+		end
+	elseif o == "restore" then
+		if a == "0" or not string.match(h, "^[0-9a-f]+$") or #h ~= 64 or l == "0" then
+			return nil, "a restore ticket needs a build, a SHA-256 and a length"
+		end
+	else
+		return nil, "unknown twin order"
+	end
+	return table.concat({ TWIN_TAG, o, j, a, h, l, x, n }, "\n"), nil
+end
+
+function Signing.verifyTwin(data): (boolean, string?, string?)
+	local canonical, why = Signing.twinCanonical(data)
 	if not canonical then
 		return false, why, nil
 	end

@@ -58,6 +58,7 @@
 				"RemoteDebug": { "$path": "src/server/RemoteDebug.luau" },
 				"LiveDebug": { "$path": "src/server/LiveDebug.luau" },
 				"Bundle": { "$path": "src/server/Bundle.luau" },
+				"Twin": { "$path": "src/server/Twin.luau" },
 				"Settings": { "$path": "src/server/Settings.luau" },
 				"Registry": { "$path": "src/server/Registry.luau" },
 				"Transport": { "$path": "src/server/Transport.luau" },
