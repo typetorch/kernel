@@ -1656,6 +1656,9 @@ MODES38.rehearsal = table.find(process.args, "--rehearsal") ~= nil
 -- prod-channel branch) with the same dev-channel C: prod rules still refuse it.
 MODES38.rehearsalBranch = table.find(process.args, "--rehearsal-branch") ~= nil
 MODES38.rehearsalBranchProd = table.find(process.args, "--rehearsal-branch-prod") ~= nil
+if MODES38.rehearsalBranch then
+	dataStore.data.settings = deepCopy(SMOKE.settings.switch) -- an owner (UserId 1) who may /tt branch
+end
 if MODES38.rehearsal or MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
 	GAME_ROOT_PROPS.PrivateServerId = "ps-rehearse"
 	GAME_ROOT_PROPS.PrivateServerOwnerId = 0
@@ -2361,7 +2364,7 @@ local function finish()
 	check(`no unexpected errors on kernel threads{if #unexpected > 0 then ": " .. unexpected[1] else ""}`, #unexpected == 0)
 	check(`no swap ran on a thread its own stopped generation owned (busy-flag hazard){if #hazards > 0 then ": " .. hazards[1] else ""}`, #hazards == 0)
 	check("the kernel never used a MemoryStore sorted map (0.3.2: fleet status and reports are API only)", #sortedMapRequests == 0)
-	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac and not MODES38.softShutdown then
+	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac and not MODES38.softShutdown and not MODES38.rehearsalBranch then
 		check("no HTTP request without settings.fleet", #httpRequests == 0)
 	end
 	local leaked = false
@@ -5705,6 +5708,7 @@ if MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
 	badB.b = "dev\nx"
 	check("rehearsal-branch: a b with a control character is refused", not ask("begin", { ticket = badB }).ok)
 	check("rehearsal-branch: still not active", ask("status").active == false and SMOKE.workspace.attributes.TypeTorchTest == nil)
+	local homeSeq = status().appliedSeq
 	local began = ask("begin", { ticket = ticket() })
 	local status0 = ask("status")
 	check(`rehearsal-branch: the signed branch ticket begins{if began.ok then "" else ": " .. tostring(began.error)}`, began.ok and status0.active == true and status0.ticketBranch == ticket().b and status0.branchTickets == true)
@@ -5716,7 +5720,7 @@ if MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
 			`rehearsal-branch-prod: a prod-channel branch still takes only prod-channel payloads ({tostring(swapped.error)})`,
 			not swapped.ok and string.find(tostring(swapped.error), "dev-channel; this server only takes prod", 1, true) ~= nil and running() == "aaaaaaa-111111"
 		)
-		check("rehearsal-branch-prod: the server keeps its branch and rules", ask("status").branch == "prod" and root:GetAttribute("Branch") == "prod" and root:GetAttribute("Channel") == "prod")
+		check("rehearsal-branch-prod: the server keeps its branch, rules and seq", ask("status").branch == "prod" and root:GetAttribute("Branch") == "prod" and root:GetAttribute("Channel") == "prod" and status().appliedSeq == homeSeq)
 		finish()
 	end
 	check(`rehearsal-branch: the swap runs the dev build under dev{if swapped.ok then "" else ": " .. tostring(swapped.error)}`, swapped.ok and running() == "ccccccc-333333")
@@ -5725,8 +5729,31 @@ if MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
 		ask("status").branch == "dev" and root:GetAttribute("Branch") == "dev" and root:GetAttribute("BranchChannel") == "dev" and root:GetAttribute("Channel") == "dev"
 	)
 	check("rehearsal-branch: nothing stored (no private record, the stored prod head untouched)", dataStore.data["private/ps-rehearse"] == nil and dataStore.data.heads.prod.assetId == 1001)
-	local back = ask("swap", { assetId = 1001, artifactId = "aaaaaaa-111111" })
+	check("rehearsal-branch: under dev the server orders dev's deploys by the head's seq", status().appliedSeq == 5)
+	-- A dev's /tt branch on this server would store its branch in the private record: refused while a branch ticket ran.
+	local owner = newInstance("Player", "Owner")
+	owner.UserId = 1 -- the creator
+	owner.Parent = GAME_ROOT
+	table.insert(fakePlayers, owner)
+	services.ReplicatedStorage.TypeTorch.Net.OnServerEvent:Fire(owner, "*", "__tt/switch", { id = 77, branch = "prod" })
+	local answer = nil
+	waitFor("the owner's switch answer", function()
+		for _, call in firedToClient do
+			if call[1] == owner and call[3] == "__tt/switch" and type(call[4]) == "table" and call[4].id == 77 then
+				answer = call[4]
+				return true
+			end
+		end
+		return false
+	end)
+	check(`rehearsal-branch: the owner's switch is refused ({answer and tostring(answer.error)})`, answer ~= nil and answer.ok == false and string.find(tostring(answer.error), "stores no private record", 1, true) ~= nil)
+	check(
+		"rehearsal-branch: no private record is written after a branch ticket (the owner's switch changed nothing)",
+		dataStore.data["private/ps-rehearse"] == nil and status().branch == "dev" and running() == "ccccccc-333333"
+	)
+	local back = ask("swap", { assetId = 1001, artifactId = "aaaaaaa-111111", seq = 0 })
 	check(`rehearsal-branch: a swap back to the live build runs under the server's own branch{if back.ok then "" else ": " .. tostring(back.error)}`, back.ok and running() == "aaaaaaa-111111" and ask("status").branch == "prod" and root:GetAttribute("Channel") == "prod")
+	check(`rehearsal-branch: back home the server's own seq returns (an unsigned seq can't reset it: {tostring(status().appliedSeq)} vs {tostring(homeSeq)})`, status().appliedSeq == homeSeq and homeSeq > 0)
 	SMOKE.timeShift = 400 -- past the ticket's expiry
 	local late = ask("swap", { assetId = "1003" })
 	check("rehearsal-branch: after the ticket expires the branch swap is refused", not late.ok and string.find(tostring(late.error), "expired", 1, true) ~= nil and running() == "aaaaaaa-111111")

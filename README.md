@@ -93,8 +93,12 @@ under "Owners and owner switches" below.
   from a signed ticket, and every other binding stays (prod keys, this JobId, the two builds, at most 15 minutes, a
   one-time nonce, non-public servers only). `swap` to `t` then runs the candidate under branch `b` (the server's
   branch name, branch channel and rules become `b`'s; `b`'s own channel rule: a prod-channel branch still takes only
-  prod-channel payloads, a dev branch takes dev builds as a reserved dev server does). Nothing is stored (no private
-  record, no stored head). `swap` to `f` goes back under the server's own branch.
+  prod-channel payloads, a dev branch takes dev builds as a reserved dev server does). Nothing is stored: from a
+  branch ticket on, the server writes no private record (its branch, a pin, a reserved server's branch), and no
+  stored head changes. `swap` to `f` goes back under the server's own branch and its seq at `begin`; under `b` the seq
+  is the signed head's on a signed-only branch (an unsigned seq can't reopen old deploys or shut out new ones), the
+  CLI's on a dev branch. A failed swap leaves the server on its own branch. A dev `b` keeps dev rules for the rest of
+  the server's life (it follows `b`'s deploys); the server stays muted and flagged `TypeTorchTest`.
 - Twin (0.5.13, plans/41; `Twin.luau`, the box's attribute `Twin` = 1): `typetorch twin <jobId>` copies a live
   server's state into a fresh Team Test server on the same place version and build. Same box and attribute protocol as
   the swap rehearsal below, which since 0.5.13 exists on **every** server (a capture can target a public one), with its
