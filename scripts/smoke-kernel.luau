@@ -1651,7 +1651,7 @@ end
 -- tasks: ServerStorage.TypeTorchRehearsal Request/Reply attributes, a ticket signed with the test keys (REH1 for this
 -- JobId, REH2 for another), the clock fixed so the ticket's expiry (1766600000) is 5 minutes ahead.
 MODES38.rehearsal = table.find(process.args, "--rehearsal") ~= nil
--- `--rehearsal-branch` (0.5.13): the same server with a BRANCH ticket (REH3: b = "dev", t = C, the dev-channel build):
+-- `--rehearsal-branch` (0.5.15): the same server with a BRANCH ticket (REH3: b = "dev", t = C, the dev-channel build):
 -- the swap takes C under dev (name, channel, rules), never stored. `--rehearsal-branch-prod`: REH4 names b = "prod" (a
 -- prod-channel branch) with the same dev-channel C: prod rules still refuse it.
 MODES38.rehearsalBranch = table.find(process.args, "--rehearsal-branch") ~= nil
@@ -5713,6 +5713,11 @@ if MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
 	local status0 = ask("status")
 	check(`rehearsal-branch: the signed branch ticket begins{if began.ok then "" else ": " .. tostring(began.error)}`, began.ok and status0.active == true and status0.ticketBranch == ticket().b and status0.branchTickets == true)
 	check("rehearsal-branch: a replayed ticket (same nonce) is refused", not ask("begin", { ticket = ticket() }).ok)
+	local twinBegun = ask("twinBegin", { ticket = { o = "restore" } })
+	check(
+		"rehearsal-branch: no twin restore on a server holding a branch ticket",
+		not twinBegun.ok and string.find(tostring(twinBegun.error), "rehearsal began", 1, true) ~= nil and SMOKE.workspace.attributes.TypeTorchTwin == nil
+	)
 	check("rehearsal-branch: a swap to a build the ticket doesn't name is refused", not ask("swap", { assetId = 1002 }).ok and running() == "aaaaaaa-111111")
 	local swapped = ask("swap", { assetId = "1003", artifactId = "ccccccc-333333", seq = 5 })
 	if MODES38.rehearsalBranchProd then
@@ -5867,6 +5872,15 @@ do
 		end
 		local begun = askPublic("begin", { ticket = { j = "x" } })
 		check("0.5.13: no rehearsal on a public server", not begun.ok and string.find(tostring(begun.error), "public", 1, true) ~= nil)
+		-- 0.5.15: a validly signed branch ticket (REH3, b = "dev") is refused the same way, and no swap follows.
+		local branchBegun = askPublic("begin", {
+			ticket = { j = "smoke-job-0001", f = 1001, t = 1003, x = 1766600000, n = "smoke-nonce-0003", b = "dev", sig = SIGS.REH3.sig, sigF = SIGS.REH3.sigF },
+		})
+		local branchSwap = askPublic("swap", { assetId = "1003", artifactId = "ccccccc-333333", seq = 5 })
+		check(
+			"0.5.15: a signed branch ticket is refused on a public server, and no swap runs",
+			not branchBegun.ok and string.find(tostring(branchBegun.error), "public", 1, true) ~= nil and not branchSwap.ok and askPublic("status").branch == "prod"
+		)
 		local twinBegun = askPublic("twinBegin", { ticket = { o = "restore" } })
 		check("0.5.13: no twin restore on a public server", not twinBegun.ok and string.find(tostring(twinBegun.error), "public", 1, true) ~= nil)
 		local captured = askPublic("twinCapture", { ticket = { o = "capture", j = "another-job" } })

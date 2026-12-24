@@ -157,7 +157,7 @@ local Registry = require(script.Parent.Registry)
 -- Audit S2.1: the private record writer and reader, captured before any payload runs (game code can replace module
 -- fields; a replaced setPrivateBranch would be handed privateRecords.mac).
 privateRecords.write, privateRecords.read = Registry.setPrivateBranch, Registry.privateOverride
--- 0.5.13: a server that accepted a branch ticket (preview) stores no private record (its branch, a pin, a reserved
+-- 0.5.15: a server that accepted a branch ticket (preview) stores no private record (its branch, a pin, a reserved
 -- server's branch) for the rest of its life: the ticket's branch never outlives the server.
 do
 	local writePrivate = privateRecords.write
@@ -4288,7 +4288,7 @@ end
 -- fleet heartbeats, reports, alerts, error reports and debug bundles are off (Fleet/Errors/Bundle inactive), and
 -- workspace:GetAttribute("TypeTorchTest") is true. The Configuration exists only on non-public servers (Team Test
 -- servers read as "reserved"; Studio too) and never replicates (ServerStorage).
--- 0.5.13 BRANCH TICKETS (`typetorch preview <branch>`): a ticket may also sign `b` (Signing: tag tt1rehearsal2, so a
+-- 0.5.15 BRANCH TICKETS (`typetorch preview <branch>`): a ticket may also sign `b` (Signing: tag tt1rehearsal2, so a
 -- `b` can't be added to or dropped from a signed ticket). Its "swap" to `t` then takes the candidate UNDER BRANCH b: this
 -- server's branch becomes b for the swap (name, channel, rules; b's own requireChannel: a prod-channel branch still
 -- takes only prod-channel payloads, a dev branch takes dev builds as a reserved dev server does), never stored (no
@@ -4324,7 +4324,7 @@ do
 			readyTimeout = Constants.READY_TIMEOUT,
 			busy = busy or pendingHead ~= nil,
 			active = ticket ~= nil,
-			-- 0.5.13: takes branch tickets (`b`); the protocol number stays 2 (plain tickets are unchanged).
+			-- 0.5.15: takes branch tickets (`b`); the protocol number stays 2 (plain tickets are unchanged).
 			branchTickets = true,
 			ticketBranch = ticket and ticket.b or nil,
 		}
@@ -4806,7 +4806,7 @@ do
 			if assetId == nil or (assetId ~= ticket.f and assetId ~= ticket.t) then
 				return { ok = false, error = "the ticket names other builds" }
 			end
-			-- 0.5.13: the candidate of a branch ticket runs under the signed branch b; the live build under the server's own.
+			-- 0.5.15: the candidate of a branch ticket runs under the signed branch b; the live build under the server's own.
 			local branch = if ticket.b ~= nil and assetId == ticket.t then ticket.b else (ticket.home or myBranch)
 			-- seq orders later deploys of that branch on this server. Back home: the seq the server had when the ticket
 			-- began. Under b: on a branch that takes only signed builds, its signed head's seq (an unsigned seq could reopen

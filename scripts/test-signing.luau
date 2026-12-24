@@ -488,7 +488,7 @@ return function(check: (string, boolean) -> (), helpers)
 	local rehearsalAsTwin = table.clone(capture)
 	rehearsalAsTwin.sig = ticket.sig
 	check("twin: a rehearsal signature is no twin signature", not (Signing.verifyTwin(rehearsalAsTwin)))
-	-- 0.5.13 branch tickets (tt1rehearsal2, `b`; CLI signRehearsalDual with b = "dev", same test keys).
+	-- 0.5.15 branch tickets (tt1rehearsal2, `b`; CLI signRehearsalDual with b = "dev", same test keys).
 	local branchTicket = table.clone(ticket)
 	branchTicket.b = "dev"
 	branchTicket.sig = "E6yWHIGjGXEHrRWznQepBjOcy+T0ZLLLOQNwarW0HKKNowoKP+pi5ZVRhLCafNhs8sQ6D94GIf6Y9uHKymNLCQ=="
