@@ -51,6 +51,7 @@
 				"Logs": { "$path": "src/server/Logs.luau" },
 				"Fleet": { "$path": "src/server/Fleet.luau" },
 				"Fallback": { "$path": "src/server/Fallback.luau" },
+				"SoftShutdown": { "$path": "src/server/SoftShutdown.luau" },
 				"Health": { "$path": "src/server/Health.luau" },
 				"Messaging": { "$path": "src/server/Messaging.luau" },
 				"Budget": { "$path": "src/server/Budget.luau" },

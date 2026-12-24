@@ -758,6 +758,12 @@ local function keyValueStore()
 	function store:SetAsync(key, value)
 		data[key] = deepCopy(value)
 	end
+	-- 0.5.14 (soft shutdown claims): returns the removed value.
+	function store:RemoveAsync(key)
+		local old = data[key]
+		data[key] = nil
+		return deepCopy(old)
+	end
 	function store:UpdateAsync(key, transform)
 		self.updates[key] = (self.updates[key] or 0) + 1
 		if self.failUpdates > 0 then
@@ -951,6 +957,34 @@ local services = {
 			return dataStore
 		end,
 	},
+	-- 0.5.14 (soft shutdown): JSON stands in for SerializeValue, zstd for CompressBuffer, hex for Base64. Kept under other
+	-- names (twin's stand-ins below are the default): `--soft-shutdown` swaps these in before the kernel starts.
+	SoftSerializationService = {
+		SerializeValue = function(_, value)
+			return buffer.fromstring(serde.encode("json", value))
+		end,
+		DeserializeValue = function(_, raw)
+			return serde.decode("json", buffer.tostring(raw))
+		end,
+	},
+	SoftEncodingService = {
+		CompressBuffer = function(_, raw)
+			return buffer.fromstring(serde.compress("zstd", buffer.tostring(raw)))
+		end,
+		DecompressBuffer = function(_, raw)
+			return buffer.fromstring(serde.decompress("zstd", buffer.tostring(raw)))
+		end,
+		Base64Encode = function(_, raw)
+			return buffer.fromstring((string.gsub(buffer.tostring(raw), ".", function(c)
+				return string.format("%02x", string.byte(c))
+			end)))
+		end,
+		Base64Decode = function(_, raw)
+			return buffer.fromstring((string.gsub(buffer.tostring(raw), "%x%x", function(h)
+				return string.char(tonumber(h, 16))
+			end)))
+		end,
+	},
 	MemoryStoreService = {
 		GetHashMap = function()
 			return memoryStore
@@ -1142,7 +1176,7 @@ end
 
 local kernelFolder = newInstance("Folder", "TypeTorchKernel")
 kernelFolder.Parent = services.ServerScriptService
-for name, file in { Kernel = "Kernel.server.luau", Api = "Api.luau", Access = "Access.luau", Logs = "Logs.luau", Registry = "Registry.luau", Fleet = "Fleet.luau", Fallback = "Fallback.luau", Health = "Health.luau", Messaging = "Messaging.luau", Budget = "Budget.luau", Errors = "Errors.luau", RemoteDebug = "RemoteDebug.luau", LiveDebug = "LiveDebug.luau", Bundle = "Bundle.luau", Twin = "Twin.luau", Settings = "Settings.luau", Transport = "Transport.luau", Signing = "Signing.luau" } do
+for name, file in { Kernel = "Kernel.server.luau", Api = "Api.luau", Access = "Access.luau", Logs = "Logs.luau", Registry = "Registry.luau", Fleet = "Fleet.luau", Fallback = "Fallback.luau", SoftShutdown = "SoftShutdown.luau", Health = "Health.luau", Messaging = "Messaging.luau", Budget = "Budget.luau", Errors = "Errors.luau", RemoteDebug = "RemoteDebug.luau", LiveDebug = "LiveDebug.luau", Bundle = "Bundle.luau", Twin = "Twin.luau", Settings = "Settings.luau", Transport = "Transport.luau", Signing = "Signing.luau" } do
 	sourceInstance(if name == "Kernel" then "Script" else "ModuleScript", name, `src/server/{file}`).Parent = kernelFolder
 end
 local entryTemplate = sourceInstance("Script", "Entry", "src/server/Entry.server.luau")
@@ -1292,6 +1326,8 @@ local MODES38 = {
 	privateNomac = table.find(process.args, "--private-nomac") ~= nil,
 	privateBadmac = table.find(process.args, "--private-badmac") ~= nil,
 	privateNokey = table.find(process.args, "--private-nokey") ~= nil,
+	-- 0.5.14 `--soft-shutdown`: owner-signed soft shutdown orders (SoftShutdown.luau) on a public server.
+	softShutdown = table.find(process.args, "--soft-shutdown") ~= nil,
 }
 MODES38.blindAny = MODES38.blindPeer or MODES38.blindBackup or MODES38.blindBackupFail or MODES38.blindNoFallback
 MODES38.privateAny = MODES38.privateMac or MODES38.privateNomac or MODES38.privateBadmac or MODES38.privateNokey
@@ -1744,7 +1780,7 @@ local function joinPlayer(userId: number, name: string, bounce: number?, fire: b
 	return instance
 end
 
-if FALLBACK_FLEET or MODES38.privateNomac then
+if FALLBACK_FLEET or MODES38.privateNomac or MODES38.softShutdown then
 	dataStore.data.settings = deepCopy(SMOKE.settings.fleet) -- 0.3.8: was ConfigService TypeTorchFleet
 end
 if HOLD_OPTOUT_MODE then
@@ -1817,6 +1853,30 @@ if MIDSWAP_MODE then
 		if SMOKE.breakA then
 			return "fail" -- the last known good fails too
 		end
+	end
+end
+if MODES38.softShutdown then
+	-- 0.5.14: A registers its soft shutdown handlers while it starts (it takes 1 s); a player moved here is already in
+	-- the server and claimed their state before that: the restore must still reach A once it runs.
+	SMOKE.startDelay = 1
+	SMOKE.softRestored = {}
+	services.SerializationService, services.EncodingService = services.SoftSerializationService, services.SoftEncodingService
+	dataStore.data.u35 = { v = 1, n = "softboot0001", t = math.floor(BASE_MS / 1000), pv = 8, from = "old", d = "7b22636f696e73223a3335307d" }
+	SMOKE.earlyArrival = joinPlayer(35, "EarlyArrival", nil, false)
+	local early = SMOKE.earlyArrival
+	early.JoinData = { TeleportData = { TypeTorch = { bounce = 1, ss = { n = "softboot0001" } } } }
+	SMOKE.behave["aaaaaaa-111111"] = function(kernel)
+		kernel:onSoftShutdown({
+			save = function(player)
+				if player.Name == "SaveFails" then
+					error("the game's save broke (smoke)")
+				end
+				return { coins = player.UserId * 10, zone = string.rep("harbor ", 40) }
+			end,
+			restore = function(player, value)
+				SMOKE.softRestored[player.Name] = value
+			end,
+		})
 	end
 end
 if CLIENT_FAIL_MODE then
@@ -2296,7 +2356,7 @@ local function finish()
 	check(`no unexpected errors on kernel threads{if #unexpected > 0 then ": " .. unexpected[1] else ""}`, #unexpected == 0)
 	check(`no swap ran on a thread its own stopped generation owned (busy-flag hazard){if #hazards > 0 then ": " .. hazards[1] else ""}`, #hazards == 0)
 	check("the kernel never used a MemoryStore sorted map (0.3.2: fleet status and reports are API only)", #sortedMapRequests == 0)
-	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac then
+	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac and not MODES38.softShutdown then
 		check("no HTTP request without settings.fleet", #httpRequests == 0)
 	end
 	local leaked = false
@@ -4709,6 +4769,121 @@ if MODES38.perf then
 	local perf = status().perf
 	check("perf: status().perf = the last minute (a, m, p, s), untouched by heartbeats", perf ~= nil and perf.s == 5 and perf.m == 8 and perf.a == 52.8 and perf.p == 240)
 	check("perf: api:fleetStatus() (the roll call, analytics) carries no pf", SMOKE.kernel:fleetStatus().pf == nil)
+	finish()
+end
+
+if MODES38.softShutdown then
+	-- A public prod server on place version 7 runs A; its generation registers soft shutdown handlers. Timings shrink.
+	Constants.SS_JITTER, Constants.SS_NOTICE, Constants.SS_RETRY, Constants.SS_WINDOW, Constants.SS_SAVE_TIMEOUT = 0.05, 0.3, 0.6, 1.5, 0.3
+	local SoftShutdown = requireInstance(kernelFolder.SoftShutdown)
+	local restored = SMOKE.softRestored
+	check("soft shutdown: A is running", waitFor("A", function()
+		return running() == "aaaaaaa-111111"
+	end, 6))
+	local api = SMOKE.kernel
+	check("soft shutdown: api:onSoftShutdown exists (0.5.14) and refuses a non-table", typeof(api.onSoftShutdown) == "function" and not pcall(api.onSoftShutdown, api, 5))
+	check("soft shutdown: a state claimed while A was starting reaches A's restore once it runs", waitFor("early restore", function()
+		return restored.EarlyArrival ~= nil and restored.EarlyArrival.coins == 350
+	end, 2) and dataStore.data.u35 == nil)
+	local early = SMOKE.earlyArrival
+	-- EarlyArrival leaves before the order, so the drain's counts below are only P1..P4.
+	early.Parent = nil
+	table.remove(fakePlayers, table.find(fakePlayers, early))
+	services.Players.PlayerRemoving:Fire(early)
+	local p1 = joinPlayer(31, "P1")
+	local p2 = joinPlayer(32, "SaveFails")
+	-- Came back through this order's lobby (matchmaking sent them to an old server): forwarded to the public pool.
+	local p3 = joinPlayer(33, "Returned", nil, false)
+	p3.JoinData = { TeleportData = { TypeTorch = { bounce = 2, ss = { n = "softsmoke0001" } } } }
+	services.Players.PlayerAdded:Fire(p3)
+	-- Came back and out of bounces: stays here, with their stored state.
+	local p4 = joinPlayer(34, "Capped", nil, false)
+	p4.JoinData = { TeleportData = { TypeTorch = { bounce = 3, ss = { n = "softsmoke0001" } } } }
+	services.Players.PlayerAdded:Fire(p4)
+	task.wait(0.2)
+	-- (Capped's own claim on join found nothing yet: the stored state is written now, as an old server would have.)
+	dataStore.data.u34 = { v = 1, n = "softsmoke0001", t = math.floor(BASE_MS / 1000), pv = 8, from = "old", d = "7b22636f696e73223a3334307d" }
+	local order = { k = "ss", pl = 42, pv = 8, by = 1, t = BASE_MS, n = "softsmoke0001" }
+	publish("TypeTorch/deploy", order)
+	check("soft shutdown: an unsigned order is refused", waitFor("unsigned", function()
+		return said("soft shutdown order refused")
+	end, 2) and #teleports == 0)
+	publish("TypeTorch/deploy", { k = "ss", pl = 42, pv = 8, by = 2, t = BASE_MS, n = "softsmoke0002", sig = SIGS.SS2.sig, sigF = SIGS.SS2.sigF })
+	check("soft shutdown: a signed order from a non-owner is ignored", waitFor("non-owner", function()
+		return said("2 is not an owner")
+	end, 2) and #teleports == 0)
+	publish("TypeTorch/deploy", { k = "ss", pl = 42, pv = "8", by = 1, t = BASE_MS, n = "x" })
+	check("soft shutdown: a malformed order is ignored and never becomes a deploy", waitFor("malformed", function()
+		return said("soft shutdown order ignored: bad pv")
+	end, 2) and running() == "aaaaaaa-111111")
+	local tampered = deployMessage("SS1", order, { "sig" })
+	tampered.pv = 9
+	publish("TypeTorch/deploy", tampered)
+	task.wait(0.3)
+	check("soft shutdown: a signed order with a changed field is refused", #teleports == 0 and status().softShutdown.drain == nil and said("sig matches no trusted key"))
+	local firedBefore = #firedToClient
+	publish("TypeTorch/deploy", deployMessage("SS1", order, { "sig" }))
+	check("soft shutdown: the signed owner order starts a drain (event soft_shutdown_start)", waitFor("start", function()
+		return hasEvent("soft_shutdown_start", "n", "softsmoke0001")
+	end, 2))
+	check("soft shutdown: every player gets the notice (__tt/notice)", waitFor("notice", function()
+		local noticed = {}
+		for index = firedBefore + 1, #firedToClient do
+			local call = firedToClient[index]
+			for position = 2, #call - 1 do
+				if call[position] == Constants.CHANNEL_NOTICE and call[position + 1] == Constants.SS_NOTICE_TEXT then
+					noticed[call[1].Name] = true
+				end
+			end
+		end
+		return noticed.P1 and noticed.SaveFails and noticed.Returned and noticed.Capped
+	end, 2))
+	check("soft shutdown: P1 goes to a new reserved lobby (bounce 1, ss.hop, the nonce, the source JobId)", waitFor("lobby", function()
+		local list = teleportsOf("P1")
+		local data = list[1] and bounceData(list[1])
+		return data ~= nil and list[1].options.ReservedServerAccessCode ~= nil and data.bounce == 1 and data.why == "soft" and data.from == JOB and data.ss.n == "softsmoke0001" and data.ss.hop == 1
+	end, 3))
+	local stored = dataStore.data.u31
+	local decodedOk, decoded = false, nil
+	if stored then
+		decodedOk, decoded = SoftShutdown.decode(stored.d, stored.z)
+	end
+	check("soft shutdown: P1's state is in the DataStore under u31 (nonce, version, zstd) and decodes", stored ~= nil and stored.n == "softsmoke0001" and stored.pv == 8 and stored.z == "zstd" and decodedOk and decoded.coins == 310)
+	check("soft shutdown: a player whose save fails stays (no teleport, no kick)", #teleportsOf("SaveFails") == 0 and #kicked == 0 and said("32 stays here"))
+	check("soft shutdown: a player back from this order's lobby goes to the public pool (no reserved code, ForcePublicServer, bounce 3)", waitFor("returned", function()
+		local list = teleportsOf("Returned")
+		local data = list[1] and bounceData(list[1])
+		return data ~= nil and list[1].options.ReservedServerAccessCode == nil and list[1].options.ForcePublicServer == true and data.bounce == 3 and data.ss.hop == nil
+	end, 2))
+	check("soft shutdown: a returned player out of bounces stays and gets the stored state restored here", waitFor("capped", function()
+		return restored.Capped ~= nil and restored.Capped.coins == 340
+	end, 2) and #teleportsOf("Capped") == 0 and dataStore.data.u34 == nil)
+	-- The teleported players leave, as on Roblox.
+	for _, player in { p1, p3 } do
+		player.Parent = nil
+		table.remove(fakePlayers, table.find(fakePlayers, player))
+		services.Players.PlayerRemoving:Fire(player)
+	end
+	check("soft shutdown: the drain ends partial (2 moved, 2 stayed) with an event and status/heartbeat ss", waitFor("done", function()
+		local s = status().softShutdown
+		return s ~= nil and s.drain ~= nil and s.drain.st == "partial" and s.drain.mv == 2 and s.drain.sy == 2 and hasEvent("soft_shutdown", "moved", 2)
+	end, 6))
+	check("soft shutdown: a warning alert soft_shutdown_partial reaches the fleet API", waitFor("alert", function()
+		local alert = alertsOf("soft_shutdown_partial")[1]
+		return alert ~= nil and alert.level == "warning"
+	end, 4))
+	check("soft shutdown: a fleet heartbeat carries ss (the drain's counters)", waitFor("heartbeat ss", function()
+		for _, request in httpRequests do
+			if string.find(request.url, "/v1/fleet/heartbeat", 1, true) and request.body and request.body.ss and request.body.ss.n == "softsmoke0001" and request.body.ss.mv == 2 then
+				return true
+			end
+		end
+		return false
+	end, 8))
+	publish("TypeTorch/deploy", deployMessage("SS1", order, { "sig" }))
+	task.wait(0.3)
+	check("soft shutdown: the same order again does nothing (one action per nonce)", #teleportsOf("SaveFails") == 0 and #teleports == 2)
+	check("soft shutdown: nobody was kicked", #kicked == 0 and p2.Parent ~= nil and p4.Parent ~= nil)
 	finish()
 end
 

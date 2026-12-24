@@ -7,7 +7,7 @@ return {
 	-- The single version source: package.json "version" must match (typetorch kernel deploy checks). The build (git
 	-- commit) and content hash are stamped by kernel deploy as attributes on ServerScriptService.TypeTorchKernel
 	-- (KernelCommit, KernelHash); see status().kernelBuild.
-	KERNEL_VERSION = "0.5.13",
+	KERNEL_VERSION = "0.5.14",
 
 	-- The kernel's DataStore: durable heads, deployments, private records, events, and (0.3.8) the signed settings.
 	DATASTORE = "TypeTorch",
@@ -180,6 +180,7 @@ return {
 	HOLD_ATTRIBUTE = "TypeTorchHoldCharacters",
 	-- server -> client, tagged "*": "move" (this player is being moved to another server) or "load" (client code re-sent).
 	CHANNEL_HOLD = "__tt/hold",
+	-- 0.5.14: CHANNEL_HOLD also takes "clear": a soft shutdown's move failed, the player plays on here (SoftShutdown.luau).
 	-- The backup payload `typetorch kernel deploy` bakes into the place (the prod head's payload, modules only):
 	-- ServerStorage.<BACKUP_NAME>, attributes BackupArtifactId, BackupSeq, BackupBranch, BackupChannel, BackupAt.
 	BACKUP_NAME = "TypeTorchBackup",
@@ -443,5 +444,27 @@ return {
 	BUNDLE_PLAYER_LINES = 150,
 	BUNDLE_CLIENT_LINES = 30,
 	BUNDLE_RETRY_DELAYS = { 2, 5 },
+
+	-- 0.5.14 SOFT SHUTDOWN (SoftShutdown.luau; plans/01 "Soft shutdown"): an owner-signed order { k = "ss", pv, by, t, n }
+	-- on DEPLOY_TOPIC moves the players of public servers older than place version pv into new public servers through a
+	-- reserved lobby, with their session state. Orders more than SS_ORDER_MAX_AGE s from now are dropped. A draining
+	-- server waits 0..SS_JITTER s, shows SS_NOTICE_TEXT for SS_NOTICE s, gives each save handler SS_SAVE_TIMEOUT s, retries
+	-- players still here after SS_RETRY s (TELEPORT_TRIES times) and keeps moving joiners for SS_WINDOW s. The lobby waits
+	-- SS_LOBBY_WAIT s after its first arrival. Stored states (DataStore SS_STORE, key "u<UserId>") are restored only
+	-- within SS_STATE_TTL s; a restore waits SS_RESTORE_WAIT s at most for the game's handler. SS_MAX_BYTES: the stored
+	-- (Base64) state's cap, under the DataStore's 4 MB per key. SS_STATE_TTL is short on purpose: a whole move takes
+	-- under a minute, and an unclaimed entry could otherwise be restored later by a player who replays the nonce.
+	SS_ORDER_MAX_AGE = 120,
+	SS_JITTER = 3,
+	SS_NOTICE = 10,
+	SS_NOTICE_TEXT = "Servers are updating. Moving you to a new server...",
+	SS_SAVE_TIMEOUT = 5,
+	SS_RETRY = 10,
+	SS_WINDOW = 60,
+	SS_LOBBY_WAIT = 5,
+	SS_STORE = "TypeTorchSoftShutdown",
+	SS_STATE_TTL = 180,
+	SS_RESTORE_WAIT = 60,
+	SS_MAX_BYTES = 3000000,
 
 }
