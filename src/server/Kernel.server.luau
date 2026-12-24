@@ -4237,6 +4237,7 @@ do
 				assetId = current and current.artifact.assetId or nil,
 				stopDeadline = Constants.STOP_DEADLINE,
 				readyTimeout = Constants.READY_TIMEOUT,
+				busy = busy,
 			}
 		elseif action == "swap" then
 			if typeof(args.assetId) ~= "number" then
@@ -4250,6 +4251,15 @@ do
 				channel = branchChannelOf(myBranch),
 				requireChannel = if args.requireChannel == "prod" then "prod" else nil,
 			}, "rehearsal")
+			-- Wait out a running swap (the boot swap) instead of queuing behind it: a queued head would swap in later
+			-- on its own.
+			local waitUntil = os.clock() + 30
+			while busy and os.clock() < waitUntil do
+				task.wait(0.2)
+			end
+			if busy then
+				return { ok = false, error = "another swap is still running after 30 s" }
+			end
 			local started = os.clock()
 			local report = swapTo(head, "rehearsal")
 			return {
@@ -4294,6 +4304,8 @@ do
 		return { ok = false, error = `unknown action {tostring(action)}` }
 	end
 
+	-- Said at load, so the CLI's prepare task stops waiting at once on a server that never gets the hook.
+	ServerStorage:SetAttribute(REHEARSAL_HOOK, rehearsalAllowed())
 	if rehearsalAllowed() then
 		local hook = Instance.new("BindableFunction")
 		hook.Name = REHEARSAL_HOOK

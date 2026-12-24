@@ -92,7 +92,8 @@ under "Owners and owner switches" below.
   with a head admitted `rehearsal`), `persistSet` / `persistGet` (a value in the persist store, to check it crosses the
   swap) and `stop` (the generation's real stop). It passes the prod signature gate, so it exists **only in Studio** for
   now; Team Test servers started through the Game Server API join once a live probe shows what sets them apart from
-  live servers. Without it the CLI runs its classic test.
+  live servers. The ServerStorage attribute `TypeTorchRehearsal` (set at load) says whether this server gets the hook,
+  so the CLI doesn't wait for one that never comes. Without it the CLI runs its classic test.
 - Deployment history and pins (0.2.0): every deploy message is recorded in the DataStore key `deployments`;
   `api:artifacts()` lists it, `api:pinArtifact(player, assetId)` holds a server on a known artifact until its branch
   gets a newer deploy, and `api:newServer(player, branch, assetId?)` opens a reserved server pinned to one.
