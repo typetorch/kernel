@@ -272,6 +272,27 @@ function Api.forEntry(entry: Script)
 	function api:onClose(fn)
 		generation.closeHandler = if typeof(fn) == "function" then fn else nil
 	end
+	-- Kernel 0.5.12 (additive; plans/01 "Soft shutdown"): the game's session state across an owner-approved soft shutdown
+	-- (old servers move their players into new public servers after a kernel deploy). `handlers` = { save = fn(player)
+	-- -> value (anything SerializationService:SerializeValue takes; nil = nothing to carry; at most SS_SAVE_TIMEOUT s),
+	-- restore = fn(player, value) (on the server the player lands on, once this generation runs), notice =
+	-- fn(seconds) (optional: the server starts moving everyone in `seconds`) }. One set per generation; nil removes it.
+	-- Without handlers players still move, without state. Its presence marks a 0.5.12 kernel.
+	function api:onSoftShutdown(handlers)
+		if handlers ~= nil and typeof(handlers) ~= "table" then
+			error("onSoftShutdown: pass { save = fn, restore = fn, notice = fn? } or nil", 2)
+		end
+		local clean = nil
+		if handlers then
+			clean = {}
+			for _, name in { "save", "restore", "notice" } do
+				if typeof(handlers[name]) == "function" then
+					clean[name] = handlers[name]
+				end
+			end
+		end
+		services.setSoftHandlers(generation, clean)
+	end
 	-- This server's fleet status: { t, b, c?, a?, n, m, s, u, p, pv, k?, x?, v, q, g, h, e?, sv = 2 } (plans/01 "Fleet
 	-- status and deploy reports"). Cheap, no yield. The kernel writes it nowhere: the framework's analytics engine sends
 	-- it as a heartbeat and Manage > Servers' roll call answers with it. `k` (a reserved server's access code) is

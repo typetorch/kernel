@@ -42,10 +42,10 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   mounting, swaps with soft + hard stop, automatic rollback, `/tt`), `Api` (the server generation API), `Registry`
   (in-game DataStore / MemoryStore heads), `Settings` (the signed settings), `Signing` (Ed25519 rules), `Access` (dev
   access), `Transport` (stable remotes), `Logs`, `Fleet` (the fleet API sender), `Fallback`, `Health`, `Messaging`,
-  `Budget`, `Errors`, `RemoteDebug`, `LiveDebug`, `Bundle`, `vendor/` and `Entry` (disabled template, cloned per
+  `Budget`, `Errors`, `RemoteDebug`, `LiveDebug`, `Bundle`, `SoftShutdown`, `vendor/` and `Entry` (disabled template, cloned per
   generation). A place project that maps these files one by one must map `Fleet` (0.3.2), `Fallback` (0.3.6), `Health`
   (0.3.7) and `Messaging` (0.3.8), `Budget` and `Errors` (0.4.0), `RemoteDebug` (0.5.0), `Bundle` (0.5.3) and
-  `LiveDebug` (0.5.7) too; without them the kernel boots without that part and says so.
+  `LiveDebug` (0.5.7) and `SoftShutdown` (0.5.12) too; without them the kernel boots without that part and says so.
 - `src/shared/` → `ReplicatedStorage.TypeTorchKernelShared`: `Constants`, `ClientApi` (the client generation API),
   `ClientEntry` template.
 - `src/client/` → `ReplicatedFirst.TypeTorchKernelClient`: the holding screen, follows `ActiveGeneration`, swaps client
@@ -69,7 +69,7 @@ use `:` (roblox-ts calls interface methods that way). Details of each are in the
   `sendUnreliable`, `broadcastUnreliable`, `status`, `logs`, `branches`, `reload`, `rollback`, `switchBranch`,
   `artifacts`, `pinArtifact`, `newServer`, `pinned`, `onPending`, `onDevChanged`, `requestReload`, `experiment`,
   `unpin`, `keys`, `reportError`, `onClose`, `fleetStatus`, `onDeployReport`, `deployReports`, `accessCode`,
-  `reserveServer`, `clientLogs`,
+  `reserveServer`, `clientLogs`, `onSoftShutdown`,
   `settings`, `settingsStatus`, `onSettingsChanged`, `messagingSubscribe`, `messagingPublish`, `messagingStatus`,
   `onRollCall`, `runDetached`, `setAnalyticsId`, `budgetCount`, `budget`, `onRemoteDebug`, `debugDeclare`,
   `onDebugCommand`, `onDebugColumn`, `onDebugStream`, `debugColumnsChanged`.
@@ -464,6 +464,48 @@ under "Owners and owner switches" below.
   `{ ok = false, error }`, `error` = `"bad_args"`, `"not_in_server"`, `"no_reply: ..."` or `"bad_reply: ..."`. No dev
   check or rate limit here (the framework checks who asks). Missing when the place doesn't map RemoteDebug.luau; its
   presence marks a 0.5.10 kernel.
+- Soft shutdown for kernel restarts (0.5.12; `SoftShutdown.luau`, plans/01 "Soft shutdown"). A kernel change needs new
+  servers, and old servers keep the old kernel until they close. With the owner's explicit permission (never by
+  default: `typetorch kernel deploy` asks y/N after the publish or takes `--soft-shutdown`; `typetorch kernel
+  soft-shutdown` sends it later) the CLI sends one signed order `{ k = "ss", pl, pv, by, t, n, sig, sigF }` on
+  `TypeTorch/deploy` (no new subscription; older kernels drop it). It is checked like a pin: signed by the strict rule
+  over `tt1ss \n pl \n pv \n by \n t \n n`, `by` an owner, at most 120 s from now, one action per nonce (a forged copy
+  can't use one up). `pl` is the place id: another place of the universe ignores it. Only PUBLIC servers below place version `pv` act; private (VIP) and reserved servers keep their players.
+  - Old server: after 0-3 s of jitter every player gets a chat notice (`__tt/notice`, and the game's `notice(seconds)`)
+    for 10 s; then per player the game's `save(player)` (5 s at most) goes through `SerializationService:SerializeValue`,
+    `EncodingService:CompressBuffer` (zstd, when it shrinks) and Base64 into the DataStore `TypeTorchSoftShutdown`,
+    key `u<UserId>`. A player whose state can't be saved stays and plays on. The rest go (TeleportAsync, 50 a call, by
+    bounce count) to ONE new reserved server of the place, the lobby, with teleport data `{ TypeTorch = { bounce, from,
+    why = "soft", ss = { n, hop = 1 } } }`. Players still here 10 s later are tried again with fresh state, 3 times;
+    then they stay, the holding screen drops (`__tt/hold "clear"`), their stored state is deleted (a later restore would roll them back), and an alert
+    `soft_shutdown_partial` (warning) goes out. Joiners are moved too for 60 s. An empty server closes by itself.
+    Nobody is kicked.
+  - Lobby (the new reserved server): arrivals with `ss.hop` see the holding screen at once and, 5 s after the first
+    one, go on with no server named (`ForcePublicServer`): new public servers on the new version, friends can join. The
+    lobby hop does not use up a bounce.
+    Out of tries, a player stays in the lobby, gets their state there and the screen drops (`__tt/hold "clear"`).
+  - Arrival: a player with `ss.n` claims `u<UserId>` with one `RemoveAsync` (read and delete); a matching nonce younger
+    than 3 minutes goes to the game's `restore(player, value)` as soon as the running generation registered it (held
+    60 s at most). TeleportData is client-visible, so it carries only the nonce; the state is keyed by the server-side
+    UserId. MemoryStore isn't used: its game-wide quota (64 KB + 1.2 KB per user, 32 KB per item) can't hold a whole
+    fleet moving at once; a DataStore key holds 4 MB (the stored state is capped at 3 MB).
+    The restore value is session data, not a trusted record: the nonce is client-visible, so a player could rejoin
+    with it and get the same value again within those 3 minutes (if it wasn't claimed yet). Keep durable inventory
+    and currency in the game's own saves; use `save`/`restore` for things like position, round state or a party.
+  - Loops: the bounce count is shared with the Fallback moves, but this never kicks: a player matchmaking sends back to
+    a draining server with this order's nonce is forwarded to the public pool while `bounce < 3`, and at the cap stays
+    there with their state restored. A returned player whose forwards all fail stays with their state too. A try counts as failed only after its
+    full 10 s (a slow teleport keeps the state it carries), and a player moved here by another order is saved only once
+    that order's state reached the game (never overwritten).
+  - `api:onSoftShutdown({ save, restore, notice? })` (one set per generation, nil removes it; without it players move
+    without state). `status().softShutdown` = `{ drain?, lobby?, arrivals?, skipped? }`; heartbeats carry `ss = { n,
+    pv, st, sv, mv, fl, sy }` while a drain ran; events `soft_shutdown_start`, `soft_shutdown`, `refused_soft_shutdown`.
+  - Tests: `lune run scripts/test-soft-shutdown.luau` (gates, the CLI's signed string, round trip, failure paths, lobby,
+    arrivals) and `lune run scripts/smoke-kernel.luau --soft-shutdown` (the real kernel: signed, unsigned, tampered,
+    non-owner orders; notice, lobby teleport, DataStore state, forward, restore at the cap, alert, heartbeat).
+  - Not proven live yet (needs the test place): where Roblox's matchmaking puts a group teleported with no server from
+    a reserved server, that ReserveServer gives a server on the newest place version, TeleportData limits, and
+    `SerializeValue`'s limits on real game values.
 
 ## Development
 

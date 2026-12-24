@@ -1558,7 +1558,9 @@ do -- scoped: the main chunk is near Luau's 200-local limit
 		-- 0.4.0: heartbeats carry the budget summary (`bu`; the backend stores it per server). 0.4.2: and `pf` (TPS since the
 		-- last heartbeat, physics FPS); memory stays in `bu.mem`.
 		heartbeatExtra = function()
-			return { bu = Budget.summary(), pf = Budget.perfWindow() }
+			-- 0.5.12: `ss` = this server's soft shutdown drain { n, pv, st, sv, mv, fl, sy } while one ran here.
+			local module = script.Parent:FindFirstChild("SoftShutdown")
+			return { bu = Budget.summary(), pf = Budget.perfWindow(), ss = if module then require(module).heartbeat() else nil }
 		end,
 		-- 0.5.8: the data center's IATA code ("IAD"; "" in Studio). Fleet.luau reads it in a pcall (older engines lack it)
 		-- and sends it as the heartbeat's `region`.
@@ -1805,6 +1807,13 @@ swapTo = function(head, reason: string, by: number?, announced: boolean?)
 		generation.deploy = DEPLOY_REASONS[reason] or reason == "boot" or nil
 		current = generation
 		lastGeneration = generation
+		-- 0.5.12: soft shutdown restores claimed while this generation started (it registered its handlers during boot).
+		if generation.softHandlers then
+			local softModule = script.Parent:FindFirstChild("SoftShutdown")
+			if softModule then
+				task.spawn(require(softModule).handlersChanged)
+			end
+		end
 		table.insert(history, {
 			name = generation.name,
 			artifactId = generation.artifact.id,
@@ -2310,6 +2319,17 @@ local function onDeployMessage(message)
 	-- deploy, so it never becomes lastMessage. Older kernels ignore it (no branch).
 	if data.k == "rd" then
 		RemoteDebug.onWake(data)
+		return
+	end
+	-- 0.5.12 (plans/01 "Soft shutdown"): an owner-signed soft shutdown order ({ k = "ss", pv, by, t, n, sig, sigF }; no
+	-- numeric `a`, so older kernels never take it for a deploy). SoftShutdown.luau checks it. Not a deploy.
+	if data.k == "ss" then
+		local module = script.Parent:FindFirstChild("SoftShutdown")
+		if module then
+			require(module).onOrder(data)
+		else
+			warn("[TypeTorch] soft shutdown order ignored: TypeTorchKernel.SoftShutdown is missing (map src/server/SoftShutdown.luau in the place project)")
+		end
 		return
 	end
 	-- 0.5.7 (plans/34): the backend's live map wake ({ k = "lm" }; unsigned, every server, rate-limited here): post
@@ -3478,6 +3498,11 @@ local function status()
 		-- hold, peers, backup, recovery and moves ({ hold, backup, peers, chain, recovery, moving, clients }).
 		backup = if current and current.backup then true else nil,
 		fallback = Fallback.status(),
+		-- 0.5.12: { drain?, lobby?, arrivals?, skipped? } once a soft shutdown touched this server (SoftShutdown.status).
+		softShutdown = (function()
+			local module = script.Parent:FindFirstChild("SoftShutdown")
+			return if module then require(module).status() else nil
+		end)(),
 		-- 0.3.8: game messaging on the held topic and the roll call (Messaging.status); nil without the module.
 		messaging = if Messaging.missing then nil else Messaging.status(),
 		-- 0.4.0 (problem 19): error reports ({ enabled, host?, kinds, waiting, seen, sent, requests, failed, rejected,
@@ -3694,6 +3719,14 @@ Messaging.configure({
 })
 
 Api.init({
+	-- 0.5.12 (api:onSoftShutdown): the generation's soft shutdown handlers { save?, restore?, notice? }.
+	setSoftHandlers = function(generation, handlers)
+		generation.softHandlers = handlers
+		local module = script.Parent:FindFirstChild("SoftShutdown")
+		if module and generation == current then
+			require(module).handlersChanged()
+		end
+	end,
 	-- 0.4.0: error reports (api:setAnalyticsId) and the budget view (api:budgetCount, api:budget).
 	Errors = Errors,
 	Budget = Budget,
@@ -4976,6 +5009,151 @@ local function subscribe(topic: string, handler, label: string)
 		end
 	end)
 end
+-- 0.5.12 SOFT SHUTDOWN (SoftShutdown.luau; plans/01 "Soft shutdown"): the Roblox parts it needs. Scoped: the main
+-- chunk is near Luau's 200-local limit. A place project without SoftShutdown.luau boots without it.
+-- (A function, not a do block: its locals get their own frame; the main chunk is at Luau's 200-register limit.)
+;(function()
+	local module = script.Parent:FindFirstChild("SoftShutdown")
+	if module then
+		local SoftShutdown = require(module)
+		local function service(name: string)
+			local ok, found = pcall(game.GetService, game, name)
+			return if ok then found else nil
+		end
+		local serialization, encoding = service("SerializationService"), service("EncodingService")
+		local zstdOk, zstd = pcall(function()
+			return (Enum :: any).CompressionAlgorithm.Zstd
+		end)
+		local dataStore = nil
+		SoftShutdown.configure({
+			Constants = Constants,
+			jobId = game.JobId,
+			placeId = game.PlaceId,
+			placeVersion = game.PlaceVersion,
+			serverType = serverType,
+			isStudio = function()
+				return RunService:IsStudio()
+			end,
+			nowMs = function()
+				return DateTime.now().UnixTimestampMillis
+			end,
+			-- The strict rule (like pins): a failed check re-reads the key asset once (rate-limited) in case it just rotated.
+			verify = function(data)
+				local ok, why = Signing.verifySoft(data)
+				if not ok and (data.sig ~= nil or data.sigF ~= nil) then
+					local _, changed = Signing.refresh("failure")
+					if changed then
+						ok, why = Signing.verifySoft(data)
+					end
+				end
+				return ok, why
+			end,
+			isOwner = function(userId)
+				return Access.isOwnerUserId(userId)
+			end,
+			handlers = function()
+				return current and current.softHandlers
+			end,
+			players = function()
+				return Players:GetPlayers()
+			end,
+			joinData = function(player)
+				local data = player:GetJoinData()
+				return if typeof(data) == "table" then data.TeleportData else nil
+			end,
+			serialize = if serialization
+				then function(value)
+					return serialization:SerializeValue(value)
+				end
+				else nil,
+			deserialize = if serialization
+				then function(raw)
+					return serialization:DeserializeValue(raw)
+				end
+				else nil,
+			compress = if encoding and zstdOk and zstd
+				then function(raw)
+					return encoding:CompressBuffer(raw, zstd, 3)
+				end
+				else nil,
+			decompress = if encoding and zstdOk and zstd
+				then function(raw)
+					return encoding:DecompressBuffer(raw, zstd)
+				end
+				else nil,
+			base64Encode = if encoding
+				then function(raw)
+					return encoding:Base64Encode(raw)
+				end
+				else nil,
+			base64Decode = if encoding
+				then function(raw)
+					return encoding:Base64Decode(raw)
+				end
+				else nil,
+			store = {
+				set = function(key, value)
+					dataStore = dataStore or game:GetService("DataStoreService"):GetDataStore(Constants.SS_STORE)
+					dataStore:SetAsync(key, value)
+				end,
+				remove = function(key)
+					dataStore = dataStore or game:GetService("DataStoreService"):GetDataStore(Constants.SS_STORE)
+					return dataStore:RemoveAsync(key)
+				end,
+			},
+			-- The lobby: a new reserved server of this place, recorded on this server's branch (like Fallback's moves).
+			reserveServer = function()
+				local ok, code, privateServerId = pcall(TeleportService.ReserveServer, TeleportService, game.PlaceId)
+				if not ok or typeof(code) ~= "string" then
+					return nil, tostring(code)
+				end
+				privateRecords.write(privateServerId, myBranch, 0, nil, code, privateRecords.mac)
+				return code
+			end,
+			teleport = function(list, options)
+				local made, teleportOptions = pcall(Instance.new, "TeleportOptions")
+				if not made then
+					return false, `TeleportOptions: {teleportOptions}`
+				end
+				if options.accessCode then
+					teleportOptions.ReservedServerAccessCode = options.accessCode
+				else
+					-- The public pool, also from the lobby (a reserved server).
+					pcall(function()
+						(teleportOptions :: any).ForcePublicServer = true
+					end)
+				end
+				pcall(function()
+					teleportOptions:SetTeleportData(options.data)
+				end)
+				local ok, err = pcall(TeleportService.TeleportAsync, TeleportService, game.PlaceId, list, teleportOptions)
+				return ok, if ok then nil else tostring(err)
+			end,
+			send = Transport.kernelSend,
+			count = function(kind, op)
+				Budget.count("kernel", kind, op)
+			end,
+			logEvent = function(entry)
+				entry.job = game.JobId
+				Registry.logEvent(entry)
+			end,
+			alert = function(level, code, message)
+				fleetAlert(level, code, message, nil)
+			end,
+			heartbeat = function()
+				Fleet.heartbeat("ss")
+			end,
+			warn = warn,
+			print = print,
+		})
+		Players.PlayerAdded:Connect(SoftShutdown.onPlayerAdded)
+		Players.PlayerRemoving:Connect(SoftShutdown.onPlayerRemoving)
+		for _, player in Players:GetPlayers() do
+			task.spawn(SoftShutdown.onPlayerAdded, player)
+		end
+	end
+end)()
+
 subscribe(Constants.DEPLOY_TOPIC, onDeployMessage, "deploy messages")
 subscribe(Constants.PIN_TOPIC, onPinMessage, "pin messages")
 

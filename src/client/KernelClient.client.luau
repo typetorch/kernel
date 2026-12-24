@@ -529,6 +529,10 @@ local function onClientEvent(artifactId, channel, ...)
 			if mode == "move" or mode == "load" then
 				holdScreen.mine = mode
 				holdScreen.refresh()
+			elseif mode == "clear" and holdScreen.mine == "move" then
+				-- 0.5.12: a soft shutdown couldn't move this player; they play on here.
+				holdScreen.mine = nil
+				holdScreen.refresh()
 			end
 		elseif channel == (Constants.CHANNEL_RDLOGS or "__tt/rdlogs") then
 			-- 0.5.0 (plans/25, remote debug): the server asks for this client's log ring (an owner reads it from the
