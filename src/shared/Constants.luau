@@ -180,7 +180,7 @@ return {
 	HOLD_ATTRIBUTE = "TypeTorchHoldCharacters",
 	-- server -> client, tagged "*": "move" (this player is being moved to another server) or "load" (client code re-sent).
 	CHANNEL_HOLD = "__tt/hold",
-	-- 0.5.12: CHANNEL_HOLD also takes "clear": a soft shutdown's move failed, the player plays on here (SoftShutdown.luau).
+	-- 0.5.14: CHANNEL_HOLD also takes "clear": a soft shutdown's move failed, the player plays on here (SoftShutdown.luau).
 	-- The backup payload `typetorch kernel deploy` bakes into the place (the prod head's payload, modules only):
 	-- ServerStorage.<BACKUP_NAME>, attributes BackupArtifactId, BackupSeq, BackupBranch, BackupChannel, BackupAt.
 	BACKUP_NAME = "TypeTorchBackup",
@@ -445,7 +445,7 @@ return {
 	BUNDLE_CLIENT_LINES = 30,
 	BUNDLE_RETRY_DELAYS = { 2, 5 },
 
-	-- 0.5.12 SOFT SHUTDOWN (SoftShutdown.luau; plans/01 "Soft shutdown"): an owner-signed order { k = "ss", pv, by, t, n }
+	-- 0.5.14 SOFT SHUTDOWN (SoftShutdown.luau; plans/01 "Soft shutdown"): an owner-signed order { k = "ss", pv, by, t, n }
 	-- on DEPLOY_TOPIC moves the players of public servers older than place version pv into new public servers through a
 	-- reserved lobby, with their session state. Orders more than SS_ORDER_MAX_AGE s from now are dropped. A draining
 	-- server waits 0..SS_JITTER s, shows SS_NOTICE_TEXT for SS_NOTICE s, gives each save handler SS_SAVE_TIMEOUT s, retries

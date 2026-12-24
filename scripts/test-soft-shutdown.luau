@@ -1,5 +1,5 @@
 --!nonstrict
--- SoftShutdown.luau under Lune (`lune run scripts/test-soft-shutdown.luau` from kernel/), 0.5.12. The Roblox parts are
+-- SoftShutdown.luau under Lune (`lune run scripts/test-soft-shutdown.luau` from kernel/), 0.5.14. The Roblox parts are
 -- fakes (deps); Lune's own task library runs the threads with shrunk timings. Checks: the order's shape and the
 -- server/version/age/signature/owner gates; the signed string matches the CLI's (the shared test vector, verified with
 -- the plans/03 test keys); the state round-trip (SerializeValue -> zstd -> Base64 and back), the size cap and corrupt

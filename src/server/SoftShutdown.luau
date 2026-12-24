@@ -1,12 +1,12 @@
 --!nonstrict
--- TypeTorch kernel 0.5.12: SOFT SHUTDOWN for kernel restarts (plans/01 "Soft shutdown"). A kernel change needs new
+-- TypeTorch kernel 0.5.14: SOFT SHUTDOWN for kernel restarts (plans/01 "Soft shutdown"). A kernel change needs new
 -- servers: `typetorch kernel deploy` publishes the place, and old servers keep the old kernel until they close. With
 -- the OWNER'S explicit permission (never by default: `kernel deploy` asks y/N or takes --soft-shutdown; `typetorch
 -- kernel soft-shutdown` sends it later), the CLI sends a signed order and every old server moves its players into new
 -- PUBLIC servers (friends can join them, unlike reserved ones), with each player's session state.
 --
 -- ORDER. { k = "ss", pl, pv, by, t, n, sig, sigF } on Constants.DEPLOY_TOPIC (every kernel already subscribes; kernels
--- before 0.5.12 drop it: it has no numeric `a`, so it never looks like a deploy). pl = the place id (the topic is
+-- before 0.5.14 drop it: it has no numeric `a`, so it never looks like a deploy). pl = the place id (the topic is
 -- universe-wide: other places of the universe ignore it); pv = the place version that carries the new kernel; by = the owner's UserId; t = unix ms; n = a nonce (8-32 letters/digits). Signed like a pin
 -- (Signing.softCanonical: tt1ss \n pl \n pv \n by \n t \n n), checked by the kernel's strict rule (verifyPin's path), `by`
 -- must be an owner, |now - t| <= SS_ORDER_MAX_AGE s, and one order per server (the nonce). Only PUBLIC servers whose

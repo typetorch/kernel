@@ -1558,7 +1558,7 @@ do -- scoped: the main chunk is near Luau's 200-local limit
 		-- 0.4.0: heartbeats carry the budget summary (`bu`; the backend stores it per server). 0.4.2: and `pf` (TPS since the
 		-- last heartbeat, physics FPS); memory stays in `bu.mem`.
 		heartbeatExtra = function()
-			-- 0.5.12: `ss` = this server's soft shutdown drain { n, pv, st, sv, mv, fl, sy } while one ran here.
+			-- 0.5.14: `ss` = this server's soft shutdown drain { n, pv, st, sv, mv, fl, sy } while one ran here.
 			local module = script.Parent:FindFirstChild("SoftShutdown")
 			return { bu = Budget.summary(), pf = Budget.perfWindow(), ss = if module then require(module).heartbeat() else nil }
 		end,
@@ -1807,7 +1807,7 @@ swapTo = function(head, reason: string, by: number?, announced: boolean?)
 		generation.deploy = DEPLOY_REASONS[reason] or reason == "boot" or nil
 		current = generation
 		lastGeneration = generation
-		-- 0.5.12: soft shutdown restores claimed while this generation started (it registered its handlers during boot).
+		-- 0.5.14: soft shutdown restores claimed while this generation started (it registered its handlers during boot).
 		if generation.softHandlers then
 			local softModule = script.Parent:FindFirstChild("SoftShutdown")
 			if softModule then
@@ -2321,7 +2321,7 @@ local function onDeployMessage(message)
 		RemoteDebug.onWake(data)
 		return
 	end
-	-- 0.5.12 (plans/01 "Soft shutdown"): an owner-signed soft shutdown order ({ k = "ss", pv, by, t, n, sig, sigF }; no
+	-- 0.5.14 (plans/01 "Soft shutdown"): an owner-signed soft shutdown order ({ k = "ss", pv, by, t, n, sig, sigF }; no
 	-- numeric `a`, so older kernels never take it for a deploy). SoftShutdown.luau checks it. Not a deploy.
 	if data.k == "ss" then
 		local module = script.Parent:FindFirstChild("SoftShutdown")
@@ -3498,7 +3498,7 @@ local function status()
 		-- hold, peers, backup, recovery and moves ({ hold, backup, peers, chain, recovery, moving, clients }).
 		backup = if current and current.backup then true else nil,
 		fallback = Fallback.status(),
-		-- 0.5.12: { drain?, lobby?, arrivals?, skipped? } once a soft shutdown touched this server (SoftShutdown.status).
+		-- 0.5.14: { drain?, lobby?, arrivals?, skipped? } once a soft shutdown touched this server (SoftShutdown.status).
 		softShutdown = (function()
 			local module = script.Parent:FindFirstChild("SoftShutdown")
 			return if module then require(module).status() else nil
@@ -3719,7 +3719,7 @@ Messaging.configure({
 })
 
 Api.init({
-	-- 0.5.12 (api:onSoftShutdown): the generation's soft shutdown handlers { save?, restore?, notice? }.
+	-- 0.5.14 (api:onSoftShutdown): the generation's soft shutdown handlers { save?, restore?, notice? }.
 	setSoftHandlers = function(generation, handlers)
 		generation.softHandlers = handlers
 		local module = script.Parent:FindFirstChild("SoftShutdown")
@@ -4211,7 +4211,7 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			end
 			-- 0.3.9: the branch's channel, and the rules when they are stricter (a dev branch on a public server).
 			local rules = if s.rules and s.rules ~= s.channel then `, {s.rules} rules` else ""
-			-- 0.5.12: the place version, the server, how this player arrived (a move's bounce count) and soft shutdown counters.
+			-- 0.5.14: the place version, the server, how this player arrived (a move's bounce count) and soft shutdown counters.
 			local joinOk, joinData = pcall(function()
 				return player:GetJoinData().TeleportData
 			end)
@@ -5017,7 +5017,7 @@ local function subscribe(topic: string, handler, label: string)
 		end
 	end)
 end
--- 0.5.12 SOFT SHUTDOWN (SoftShutdown.luau; plans/01 "Soft shutdown"): the Roblox parts it needs. Scoped: the main
+-- 0.5.14 SOFT SHUTDOWN (SoftShutdown.luau; plans/01 "Soft shutdown"): the Roblox parts it needs. Scoped: the main
 -- chunk is near Luau's 200-local limit. A place project without SoftShutdown.luau boots without it.
 -- (A function, not a do block: its locals get their own frame; the main chunk is at Luau's 200-register limit.)
 ;(function()

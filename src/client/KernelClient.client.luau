@@ -530,7 +530,7 @@ local function onClientEvent(artifactId, channel, ...)
 				holdScreen.mine = mode
 				holdScreen.refresh()
 			elseif mode == "clear" and holdScreen.mine == "move" then
-				-- 0.5.12: a soft shutdown couldn't move this player; they play on here.
+				-- 0.5.14: a soft shutdown couldn't move this player; they play on here.
 				holdScreen.mine = nil
 				holdScreen.refresh()
 			end

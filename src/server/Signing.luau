@@ -19,7 +19,7 @@
 --   deploy messages and branch heads: tt1 \n b \n a \n i \n s \n c \n ch \n t \n r
 --   pin messages (TypeTorch/pin):     tt1pin \n b \n a \n jobs \n pct \n by \n t \n unpin
 --   the settings record (0.3.8):      tt1settings \n seq \n at \n body   (body = the exact JSON text stored; plans/20)
---   soft shutdown orders (0.5.12):    tt1ss \n pl \n pv \n by \n t \n n   (pl = the place id; n = the nonce, letters and digits)
+--   soft shutdown orders (0.5.14):    tt1ss \n pl \n pv \n by \n t \n n   (pl = the place id; n = the nonce, letters and digits)
 -- Integers in base 10 (string.format("%d"): no sign, exponent, leading zeros or fraction); `r` is "1" (rollback),
 -- "resign" (the CLI re-signed the head after `keys rotate`: same asset, new seq) or ""; `unpin` is "1" or ""; absent
 -- optional fields are ""; `jobs` is the job ids joined by "," in message order.
@@ -171,7 +171,7 @@ function Signing.pinCanonical(fields): (string?, string?)
 	return table.concat({ PIN_TAG, b, a, jobs, pct, by, t, unpin }, "\n"), nil
 end
 
--- 0.5.12: the signed string of a soft shutdown order ({pl, pv, by, t, n}; SoftShutdown.luau). nil and a reason when bad.
+-- 0.5.14: the signed string of a soft shutdown order ({pl, pv, by, t, n}; SoftShutdown.luau). nil and a reason when bad.
 function Signing.softCanonical(fields): (string?, string?)
 	local pl, pv, by, t = decimal(fields.pl), decimal(fields.pv), decimal(fields.by), decimal(fields.t)
 	local n = if typeof(fields.n) == "string" and string.match(fields.n, "^[%w]+$") and #fields.n <= 32 then fields.n else nil
@@ -722,7 +722,7 @@ function Signing.verifyTwin(data): (boolean, string?, string?)
 	return Signing.verify(canonical, data.sig, data.sigF)
 end
 
--- 0.5.12: a soft shutdown order, by the strict rule.
+-- 0.5.14: a soft shutdown order, by the strict rule.
 function Signing.verifySoft(data): (boolean, string?, string?)
 	local canonical, why = Signing.softCanonical(data)
 	if not canonical then

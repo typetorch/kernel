@@ -45,7 +45,7 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   `Budget`, `Errors`, `RemoteDebug`, `LiveDebug`, `Bundle`, `SoftShutdown`, `vendor/` and `Entry` (disabled template, cloned per
   generation). A place project that maps these files one by one must map `Fleet` (0.3.2), `Fallback` (0.3.6), `Health`
   (0.3.7) and `Messaging` (0.3.8), `Budget` and `Errors` (0.4.0), `RemoteDebug` (0.5.0), `Bundle` (0.5.3) and
-  `LiveDebug` (0.5.7) and `SoftShutdown` (0.5.12) too; without them the kernel boots without that part and says so.
+  `LiveDebug` (0.5.7) and `SoftShutdown` (0.5.14) too; without them the kernel boots without that part and says so.
 - `src/shared/` → `ReplicatedStorage.TypeTorchKernelShared`: `Constants`, `ClientApi` (the client generation API),
   `ClientEntry` template.
 - `src/client/` → `ReplicatedFirst.TypeTorchKernelClient`: the holding screen, follows `ActiveGeneration`, swaps client
@@ -464,7 +464,7 @@ under "Owners and owner switches" below.
   `{ ok = false, error }`, `error` = `"bad_args"`, `"not_in_server"`, `"no_reply: ..."` or `"bad_reply: ..."`. No dev
   check or rate limit here (the framework checks who asks). Missing when the place doesn't map RemoteDebug.luau; its
   presence marks a 0.5.10 kernel.
-- Soft shutdown for kernel restarts (0.5.12; `SoftShutdown.luau`, plans/01 "Soft shutdown"). A kernel change needs new
+- Soft shutdown for kernel restarts (0.5.14; `SoftShutdown.luau`, plans/01 "Soft shutdown"). A kernel change needs new
   servers, and old servers keep the old kernel until they close. With the owner's explicit permission (never by
   default: `typetorch kernel deploy` asks y/N after the publish or takes `--soft-shutdown`; `typetorch kernel
   soft-shutdown` sends it later) the CLI sends one signed order `{ k = "ss", pl, pv, by, t, n, sig, sigF }` on

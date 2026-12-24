@@ -758,7 +758,7 @@ local function keyValueStore()
 	function store:SetAsync(key, value)
 		data[key] = deepCopy(value)
 	end
-	-- 0.5.12 (soft shutdown claims): returns the removed value.
+	-- 0.5.14 (soft shutdown claims): returns the removed value.
 	function store:RemoveAsync(key)
 		local old = data[key]
 		data[key] = nil
@@ -957,8 +957,9 @@ local services = {
 			return dataStore
 		end,
 	},
-	-- 0.5.12 (soft shutdown): JSON stands in for SerializeValue, zstd for CompressBuffer, hex for Base64.
-	SerializationService = {
+	-- 0.5.14 (soft shutdown): JSON stands in for SerializeValue, zstd for CompressBuffer, hex for Base64. Kept under other
+	-- names (twin's stand-ins below are the default): `--soft-shutdown` swaps these in before the kernel starts.
+	SoftSerializationService = {
 		SerializeValue = function(_, value)
 			return buffer.fromstring(serde.encode("json", value))
 		end,
@@ -966,7 +967,7 @@ local services = {
 			return serde.decode("json", buffer.tostring(raw))
 		end,
 	},
-	EncodingService = {
+	SoftEncodingService = {
 		CompressBuffer = function(_, raw)
 			return buffer.fromstring(serde.compress("zstd", buffer.tostring(raw)))
 		end,
@@ -1325,7 +1326,7 @@ local MODES38 = {
 	privateNomac = table.find(process.args, "--private-nomac") ~= nil,
 	privateBadmac = table.find(process.args, "--private-badmac") ~= nil,
 	privateNokey = table.find(process.args, "--private-nokey") ~= nil,
-	-- 0.5.12 `--soft-shutdown`: owner-signed soft shutdown orders (SoftShutdown.luau) on a public server.
+	-- 0.5.14 `--soft-shutdown`: owner-signed soft shutdown orders (SoftShutdown.luau) on a public server.
 	softShutdown = table.find(process.args, "--soft-shutdown") ~= nil,
 }
 MODES38.blindAny = MODES38.blindPeer or MODES38.blindBackup or MODES38.blindBackupFail or MODES38.blindNoFallback
@@ -1855,10 +1856,11 @@ if MIDSWAP_MODE then
 	end
 end
 if MODES38.softShutdown then
-	-- 0.5.12: A registers its soft shutdown handlers while it starts (it takes 1 s); a player moved here is already in
+	-- 0.5.14: A registers its soft shutdown handlers while it starts (it takes 1 s); a player moved here is already in
 	-- the server and claimed their state before that: the restore must still reach A once it runs.
 	SMOKE.startDelay = 1
 	SMOKE.softRestored = {}
+	services.SerializationService, services.EncodingService = services.SoftSerializationService, services.SoftEncodingService
 	dataStore.data.u35 = { v = 1, n = "softboot0001", t = math.floor(BASE_MS / 1000), pv = 8, from = "old", d = "7b22636f696e73223a3335307d" }
 	SMOKE.earlyArrival = joinPlayer(35, "EarlyArrival", nil, false)
 	local early = SMOKE.earlyArrival
@@ -4779,7 +4781,7 @@ if MODES38.softShutdown then
 		return running() == "aaaaaaa-111111"
 	end, 6))
 	local api = SMOKE.kernel
-	check("soft shutdown: api:onSoftShutdown exists (0.5.12) and refuses a non-table", typeof(api.onSoftShutdown) == "function" and not pcall(api.onSoftShutdown, api, 5))
+	check("soft shutdown: api:onSoftShutdown exists (0.5.14) and refuses a non-table", typeof(api.onSoftShutdown) == "function" and not pcall(api.onSoftShutdown, api, 5))
 	check("soft shutdown: a state claimed while A was starting reaches A's restore once it runs", waitFor("early restore", function()
 		return restored.EarlyArrival ~= nil and restored.EarlyArrival.coins == 350
 	end, 2) and dataStore.data.u35 == nil)
