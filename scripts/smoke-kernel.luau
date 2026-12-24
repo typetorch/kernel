@@ -1653,7 +1653,7 @@ if MODES38.twin then
 		end)
 		kernel:onTwin(function(op)
 			if op == "snapshot" then
-				return { values = { Mobs = { { kind = "zombie", hp = 40 }, { kind = "brute", hp = 90 } }, Clock = { at = 12.5, fn = print } }, errors = { Broken = "boom" } }
+				return { values = { Mobs = { { kind = "zombie", hp = 40 }, { kind = "brute", hp = 90 } }, Clock = { at = 12.5, fn = print } }, errors = { Broken = `boom {SMOKE.twinSecret}` } }
 			end
 			return {}
 		end)
@@ -5423,6 +5423,7 @@ if MODES38.twin then
 	local everything = serde.encode("json", SMOKE.serialized)
 	check("twin: no part holds the secret; the string that did is redacted", string.find(everything, SMOKE.twinSecret, 1, true) == nil and string.find(everything, "<redacted>", 1, true) ~= nil)
 	check("twin: a failed hook and a function are noted, not fatal", noted("hook:Broken") and noted("hook:Clock.fn"))
+	check("twin: a hook error quoting a secret is redacted in the notes", noted("boom <redacted>") and string.find(string.sub(container, 9, 8 + headerLength), SMOKE.twinSecret, 1, true) == nil)
 	-- Restore (the twin side), on the same server.
 	SMOKE.serialized.r1 = { round = 7, wave = "boss" }
 	SMOKE.serialized.m1 = { { kind = "zombie", hp = 1 } }

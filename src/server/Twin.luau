@@ -78,6 +78,35 @@ local function containsSecret(text: string, secrets: { string }): boolean
 	return false
 end
 
+-- `text` with every secret (8+ characters) replaced by REDACTED, and at most `limit` characters (game-made text: notes,
+-- hook errors, part names). Plain find, no patterns.
+function Twin.redactText(text: any, secrets: { string }?, limit: number?): string
+	local out = tostring(text)
+	for _, secret in secrets or {} do
+		if #secret >= 8 then
+			local parts = {}
+			local from = 1
+			while true do
+				local first, last = string.find(out, secret, from, true)
+				if not first then
+					break
+				end
+				table.insert(parts, string.sub(out, from, first - 1))
+				table.insert(parts, Twin.REDACTED)
+				from = last + 1
+			end
+			if #parts > 0 then
+				table.insert(parts, string.sub(out, from))
+				out = table.concat(parts)
+			end
+		end
+	end
+	if limit and #out > limit then
+		out = string.sub(out, 1, limit) .. "..."
+	end
+	return out
+end
+
 -- (clean value, notes). `secrets`: strings at least 8 characters long that must never leave the server. Errors past
 -- MAX_ENTRIES. `path` names the value in notes.
 function Twin.clean(value: any, secrets: { string }?, path: string?): (any, { string })
@@ -105,6 +134,10 @@ function Twin.clean(value: any, secrets: { string }?, path: string?): (any, { st
 			end
 			return true, v
 		elseif kind == "buffer" then
+			if containsSecret(buffer.tostring(v), secrets :: { string }) then
+				note(`{at}: a buffer holding a secret, redacted`)
+				return true, buffer.fromstring(Twin.REDACTED)
+			end
 			-- a copy: the encoder yields between parts, and the game may write to its buffer meanwhile
 			local copy = buffer.create(buffer.len(v))
 			buffer.copy(copy, 0, v)
@@ -195,7 +228,7 @@ end
 --   sha256(buffer) -> lowercase hex.
 
 -- parts: { { name, value } } in order. meta: a JSON-able table. Returns (container buffer, header).
-function Twin.encode(parts: { any }, meta: any, notes: { string }, codec): (buffer, any)
+function Twin.encode(parts: { any }, meta: any, notes: { string }, codec, secrets: { string }?): (buffer, any)
 	local header = { v = Twin.VERSION, meta = meta, parts = {}, notes = table.clone(notes) }
 	local blobs: { buffer } = {}
 	local total = 0
@@ -217,6 +250,10 @@ function Twin.encode(parts: { any }, meta: any, notes: { string }, codec): (buff
 			table.insert(header.parts, { name = part.name, size = buffer.len(packed), raw = buffer.len(raw) })
 			table.insert(blobs, packed)
 		end
+	end
+	-- Notes quote game-made text (errors, key names): no secret leaves in them either.
+	for index, text in header.notes do
+		header.notes[index] = Twin.redactText(text, secrets, 500)
 	end
 	local headerText = codec.encode(header)
 	local out = buffer.create(4 + 4 + #headerText + total)
@@ -285,6 +322,14 @@ local held = nil -- { id, text (base64), at }
 function Twin.hold(id: string, container: buffer, codec, now: number)
 	held = { id = id, text = codec.base64(container), at = now, size = buffer.len(container), hash = codec.sha256(container) }
 	return { id = id, size = held.size, length = #held.text, hash = held.hash, chunk = Twin.CHUNK }
+end
+
+-- Drops capture `id` if it is still held (the kernel calls this HOLD_SECONDS after the capture: an unread capture
+-- doesn't stay on the server until it shuts down).
+function Twin.expire(id: string)
+	if held and held.id == id then
+		held = nil
+	end
 end
 
 -- The next chunk of capture `id` from `offset` (0-based, in base64 characters). Drops the capture after its last chunk.

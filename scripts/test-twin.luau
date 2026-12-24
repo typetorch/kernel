@@ -206,6 +206,12 @@ end
 -- persist keys -------------------------------------------------------------------------------------------------------
 check("remoteClaude never captured", Twin.skipPersistKey("remoteClaude"))
 check("kernel keys never captured", Twin.skipPersistKey("__typetorchRehearsal"))
+check("redactText replaces every secret occurrence and clips", Twin.redactText("a SECRET-12345 b SECRET-12345", { "SECRET-12345" }) == "a <redacted> b <redacted>" and Twin.redactText(string.rep("x", 20), {}, 5) == "xxxxx...")
+check("redactText ignores short secrets (under 8 characters)", Twin.redactText("abc", { "abc" }) == "abc")
+do
+	local cleaned, cleanNotes = Twin.clean({ b = buffer.fromstring("key=SECRET-12345;") }, { "SECRET-12345" })
+	check("a buffer holding a secret is redacted (noted)", buffer.tostring(cleaned.b) == Twin.REDACTED and #cleanNotes == 1)
+end
 check("framework dev-tool keys never captured (typetorch/admin holds the admin code)", Twin.skipPersistKey("typetorch/admin") and Twin.skipPersistKey("typetorch/devtools"))
 do
 	local source = buffer.fromstring("abc")
@@ -282,6 +288,13 @@ do
 	check("read: dropped after the last chunk", not Twin.read("cap-1", 0, 2).ok)
 	Twin.hold("cap-3", container, codec, 0)
 	check("read: expired after HOLD_SECONDS", not Twin.read("cap-3", 0, Twin.HOLD_SECONDS + 1).ok)
+	Twin.hold("cap-4", container, codec, 0)
+	Twin.expire("cap-other")
+	check("expire: another id leaves the capture", Twin.read("cap-4", 0, 1).ok)
+	Twin.expire("cap-4")
+	check("expire: the capture is gone, unread", not Twin.read("cap-4", 0, 1).ok)
+	local _, redactedHeader = Twin.encode({}, { jobId = "j" }, { "hook:X: its snapshot failed (token SECRET-12345)" }, codec, { "SECRET-12345" })
+	check("encode: notes are redacted", redactedHeader.notes[1] == "hook:X: its snapshot failed (token <redacted>)")
 	Twin.CHUNK = chunk
 end
 

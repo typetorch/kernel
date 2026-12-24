@@ -4320,6 +4320,7 @@ do
 		local TWIN_SEQ = 2 ^ 52
 		local twinTicket = nil -- the accepted restore ticket: { a, x, upload }
 		local lastCaptureAt = -math.huge
+		local captureSerial = 0
 
 		local function twinCodec()
 			local SerializationService = game:GetService("SerializationService")
@@ -4412,11 +4413,15 @@ do
 				return { ok = false, error = "a capture ran less than 30 s ago" }
 			end
 			lastCaptureAt = os.clock()
+			captureSerial += 1
+			local mySerial = captureSerial
 			local started = os.clock()
 			local secrets = twinSecrets()
 			local parts, notes = {}, {}
 			for _, key in Api.persistKeys() do
-				if not Twin.skipPersistKey(key) then
+				if not Twin.skipPersistKey(key) and Twin.redactText(key, secrets) ~= key then
+					table.insert(notes, "a persist key whose name holds a secret, skipped")
+				elseif not Twin.skipPersistKey(key) then
 					local ok, value, partNotes = pcall(Twin.clean, Api.persistPeek(key), secrets, `persist:{key}`)
 					if ok then
 						table.insert(parts, { name = `persist:{key}`, value = value })
@@ -4439,7 +4444,9 @@ do
 						end
 					end
 					for name, value in values do
-						if typeof(name) == "string" then
+						if typeof(name) == "string" and Twin.redactText(name, secrets) ~= name then
+							table.insert(notes, "a hook whose name holds a secret, skipped")
+						elseif typeof(name) == "string" then
 							hooks += 1
 							local cleaned, cleanedValue, partNotes = pcall(Twin.clean, value, secrets, `hook:{name}`)
 							if cleaned then
@@ -4471,9 +4478,13 @@ do
 				hooks = hooks,
 			}
 			local codec = twinCodec()
-			local container, header = Twin.encode(parts, meta, notes, codec)
+			local container, header = Twin.encode(parts, meta, notes, codec, secrets)
+			if captureSerial ~= mySerial then
+				return { ok = false, error = "a newer capture started while this one was encoding" }
+			end
 			local id = HttpService:GenerateGUID(false)
 			local held = Twin.hold(id, container, codec, os.clock())
+			task.delay(Twin.HOLD_SECONDS + 1, Twin.expire, id)
 			print(`[TypeTorch] twin capture {string.sub(id, 1, 8)}: {#header.parts} parts, {held.size} bytes in {math.floor((os.clock() - started) * 1000)} ms`)
 			return {
 				ok = true,
@@ -4602,11 +4613,24 @@ do
 			if next(hookValues) ~= nil then
 				if handler then
 					local ok, answer = pcall(handler, "restore", hookValues)
+					local secrets = twinSecrets()
 					if ok and typeof(answer) == "table" then
-						result.hooks = answer
+						-- Game-made text: names and errors are clipped and redacted (the reply is capped at 50,000 characters).
+						local hooks, count = {}, 0
+						for name, entry in answer do
+							count += 1
+							if count > 100 then
+								break
+							end
+							hooks[Twin.redactText(name, secrets, 100)] = {
+								ok = typeof(entry) == "table" and entry.ok == true,
+								error = if typeof(entry) == "table" and entry.error ~= nil then Twin.redactText(entry.error, secrets, 300) else nil,
+							}
+						end
+						result.hooks = hooks
 					else
 						result.ok = false
-						result.error = `the game's restore hooks failed: {if ok then "no answer" else tostring(answer)}`
+						result.error = `the game's restore hooks failed: {if ok then "no answer" else Twin.redactText(answer, secrets, 300)}`
 					end
 				else
 					result.ok = false
@@ -4781,6 +4805,17 @@ do
 					text = HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable or too large" })
 				end
 				pcall(box.SetAttribute, box, "Reply", text)
+				if typeof(request.action) == "string" and string.sub(request.action, 1, 4) == "twin" then
+					-- A twin chunk (player data) doesn't stay in the attributes: the task reads it at once.
+					task.delay(30, function()
+						if box:GetAttribute("Reply") == text then
+							box:SetAttribute("Reply", nil)
+						end
+						if box:GetAttribute("Request") == raw then
+							box:SetAttribute("Request", nil)
+						end
+					end)
+				end
 			end)
 		end)
 		box.Parent = ServerStorage
@@ -5290,6 +5325,9 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 		retryHead = function()
 			if not myBranch or localMode or closing then
 				return nil
+			end
+			if workspace:GetAttribute("TypeTorchTwin") == true then
+				return nil -- a twin runs the snapshot's build only (plans/41); never the branch head over its restored store
 			end
 			Registry.refreshStoredHead(myBranch, 0)
 			local head = headFor(myBranch)
