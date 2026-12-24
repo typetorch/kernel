@@ -404,5 +404,42 @@ return function(check: (string, boolean) -> (), helpers)
 	deployAsPin.sig = deploy.sig
 	check("a deploy signature is no pin signature", not (Signing.verifyPin(deployAsPin)))
 
+
+	-- 0.5.11 swap rehearsal tickets (CLI signRehearsalDual with the test vector keys).
+	local ticket = {
+		j = "5f0c1a2b-0000-4000-8000-000000000001",
+		f = 75420456542441,
+		t = 134192491895548,
+		x = 1766600000,
+		n = "a1b2c3d4e5f60718",
+		sig = "FrtkjgN3X/6i/elSOxra4+PEXxpGks8vStu7mfd8eIghXuwXd9T3DcVpx0lJ2UchUoJ9KWzbut+QogWVumNUBQ==",
+		sigF = "t7u61C2o3EgUA1Sj5UpO3riTxNHO77Qf+iaWFdLLj/Mpo/MWZPKXNeWTQO1kUVHsUeCO2zuYmG8gxuWvUm8tDA==",
+	}
+	check(
+		"rehearsal canonical",
+		Signing.rehearsalCanonical(ticket) == "tt1rehearsal\n5f0c1a2b-0000-4000-8000-000000000001\n75420456542441\n134192491895548\n1766600000\na1b2c3d4e5f60718"
+	)
+	check("rehearsal canonical refuses a missing nonce", Signing.rehearsalCanonical({ j = "a", f = 1, t = 2, x = 3 }) == nil)
+	check("rehearsal canonical refuses an empty JobId", Signing.rehearsalCanonical({ j = "", f = 1, t = 2, x = 3, n = "abcdefgh" }) == nil)
+	check("rehearsal canonical refuses a non-integer build", Signing.rehearsalCanonical({ j = "a", f = 1.5, t = 2, x = 3, n = "abcdefgh" }) == nil)
+	Signing._reset()
+	Signing.init(folder({ KeyAssetId = 99, FallbackPublicKey = FALLBACK }))
+	local fallbackOnly = table.clone(ticket)
+	fallbackOnly.sig = nil
+	check("rehearsal: sigF before the key asset loads", (Signing.verifyRehearsal(fallbackOnly)))
+	clock += 1000
+	nextRead = { publicKeys = MAIN, revokedKeys = "", version = 1 }
+	Signing.refresh("boot")
+	check("rehearsal: sig after load", (Signing.verifyRehearsal(ticket)))
+	check("rehearsal: sigF alone after load refused", not (Signing.verifyRehearsal(fallbackOnly)))
+	for _, field in { "j", "f", "t", "x", "n" } do
+		local changed = table.clone(ticket)
+		changed[field] = if typeof(ticket[field]) == "number" then ticket[field] + 1 else ticket[field] .. "0"
+		check(`rehearsal: another {field} refused`, not (Signing.verifyRehearsal(changed)))
+	end
+	local pinAsTicket = table.clone(ticket)
+	pinAsTicket.sig = VECTORS.pinRandom.sig
+	check("rehearsal: another message's signature refused", not (Signing.verifyRehearsal(pinAsTicket)))
+
 	Signing._reset()
 end

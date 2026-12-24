@@ -87,13 +87,19 @@ under "Owners and owner switches" below.
 
 ## What it does, by version
 
-- Swap rehearsal hook (0.5.11): `ServerStorage.TypeTorchRehearsal`, a server-only BindableFunction the CLI's swap
-  rehearsal (`typetorch test --cloud`, cli `rehearsal.ts`, protocol v1) drives: `status`, `swap` (the real `swapTo`,
-  with a head admitted `rehearsal`), `persistSet` / `persistGet` (a value in the persist store, to check it crosses the
-  swap) and `stop` (the generation's real stop). It passes the prod signature gate, so it exists **only in Studio** for
-  now; Team Test servers started through the Game Server API join once a live probe shows what sets them apart from
-  live servers. The ServerStorage attribute `TypeTorchRehearsal` (set at load) says whether this server gets the hook,
-  so the CLI doesn't wait for one that never comes. Without it the CLI runs its classic test.
+- Swap rehearsal box (0.5.11, protocol 2): `ServerStorage.TypeTorchRehearsal`, a Configuration on **non-public
+  servers only** (reserved and Studio; a Team Test server started through the Game Server API reads as reserved),
+  never replicated. The CLI's swap rehearsal (`typetorch test --cloud`, cli `rehearsal.ts`) runs sandboxed Game Server
+  API tasks, which can't require modules or invoke BindableFunctions but can set attributes: a task writes the JSON
+  attribute `Request` (`{id, action, args}`) and the kernel answers in `Reply` (asset ids as strings). Without a
+  ticket only `status` answers. `begin` takes a **ticket signed with the place's prod keys** (`tt1rehearsal`: this
+  server's JobId, the live build `f`, the candidate `t`, an expiry at most 15 minutes ahead, a one-time nonce;
+  `Signing.verifyRehearsal`, main key or the fallback key before the key asset loads). After it: `swap` (the real
+  `swapTo`, a head admitted `rehearsal`, prod-channel payloads only on a prod branch) to `f` or `t` only,
+  `persistSet` / `persistGet` (the persist store, to check a value crosses the swap) and `stop` (the generation's real
+  stop). From `begin` on the server is a rehearsal server: its fleet heartbeats / reports / alerts, error reports and
+  debug bundles are off, and `workspace.TypeTorchTest` is true. Game code can write the attributes too, but can't sign
+  a ticket; the most it can do is read `status` (what the server itself already knows).
 - Deployment history and pins (0.2.0): every deploy message is recorded in the DataStore key `deployments`;
   `api:artifacts()` lists it, `api:pinArtifact(player, assetId)` holds a server on a known artifact until its branch
   gets a newer deploy, and `api:newServer(player, branch, assetId?)` opens a reserved server pinned to one.
@@ -458,7 +464,7 @@ under "Owners and owner switches" below.
     `--dev`, `--vip`, `--bootstrap`, `--bootstrap-only`, `--blind`, `--empty`, `--studio-local` (0.5.4: live reload
     too), `--health`, `--health-prod`, `--lkg-boot`, `--client`, `--fleet`, `--switch`, `--durable`, 0.3.6's `--hold`,
     `--hold-optout`, `--peers`, `--peers-untrusted`, `--backup`, `--recover`, `--teleport`, `--bounce`, `--mid-swap`,
-    `--client-fail`, `--kernel-crash`, `--heads-cap`, `--access`, 0.3.7's `--health-config` and `--health-missing`,
+    `--client-fail`, `--kernel-crash`, `--heads-cap`, `--access`, 0.5.11's `--rehearsal` (the signed-ticket gate), 0.3.7's `--health-config` and `--health-missing`,
     0.3.8's `--messaging`, `--messaging-studio`, `--messaging-missing`, `--client-boot`, `--client-own`, `--settings`,
     `--settings-missing` and `--detached`, 0.3.9's `--rollback-prev`, 0.4.0's `--errors` (settings.backend, heartbeats
     with `bu`, a server error and a client batch posted templated with the pid, the budget view), 0.4.2's `--perf`
