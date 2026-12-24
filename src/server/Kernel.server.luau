@@ -672,6 +672,8 @@ end
 -- Heads a prod server may swap to, by table identity (fields can't fake it): "signed" (a verified deploy message or
 -- head), "bootstrap" (the stamped BootstrapHeads entry, or a stored head matching it), "pin" (a signed remote pin).
 local admitted: { [any]: string } = setmetatable({}, { __mode = "k" }) :: any
+-- 0.5.11: until when a "rehearsal" admission counts (the accepted ticket's expiry; 0 = none).
+local rehearsalUntil = 0
 
 local function admit(head, how: string)
 	admitted[head] = how
@@ -1672,6 +1674,10 @@ swapTo = function(head, reason: string, by: number?, announced: boolean?)
 	-- was just running when its replacement failed to start (auto-rollback); never for updates.
 	local how = admitted[head]
 	local blindOk = how == "blind" and ((reason == "boot" and lastGeneration == nil) or reason == "auto-rollback")
+	-- 0.5.11: a "rehearsal" head (signed ticket) counts only while its ticket hasn't expired.
+	if how == "rehearsal" and os.time() > rehearsalUntil then
+		how = nil
+	end
 	if signedOnly and (not how or (how == "blind" and not blindOk)) then
 		refuse("swap", if how == "blind" then "an unverified head after boot" else "not a signed head", { reason = reason, assetId = head.assetId, artifactId = head.artifactId })
 		return { ok = false, reason = reason, assetId = head.assetId, artifactId = head.artifactId, error = "refused: not signed", stage = "gate" }
@@ -2661,7 +2667,7 @@ local function lkgCandidates(exclude: number?): { any }
 		if current and head.assetId == current.artifact.assetId then
 			return
 		end
-		if signedOnly and not admitted[head] then
+		if signedOnly and (not admitted[head] or (admitted[head] == "rehearsal" and os.time() > rehearsalUntil)) then
 			return
 		end
 		seen[head.assetId] = true
@@ -4280,7 +4286,11 @@ do
 		end
 		usedNonces[data.n] = true
 		ticket = { f = data.f, t = data.t, x = data.x }
-		-- A rehearsal server from here on: nothing it does reaches the fleet, error logs or bundles as a prod server.
+		rehearsalUntil = data.x
+		-- A rehearsal server from here on: nothing it does reaches the fleet, error logs, bundles or the deployment event
+		-- log as a prod server. The fleet hears it close (not lost) first.
+		Registry.muteEvents()
+		pcall(Fleet.closing, 2)
 		Fleet.configure({ active = false })
 		if Errors then
 			Errors.configure({ active = false })
@@ -4394,11 +4404,14 @@ do
 			handling = true
 			task.spawn(function()
 				local ok, result = pcall(handle, request.action, request.args)
+				handling = false
 				local reply = if ok and typeof(result) == "table" then result else { ok = false, error = tostring(result) }
 				reply.id = request.id
 				local encoded, text = pcall(HttpService.JSONEncode, HttpService, reply)
-				box:SetAttribute("Reply", if encoded then text else HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable" }))
-				handling = false
+				if not encoded or #text > 50000 then
+					text = HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable or too large" })
+				end
+				pcall(box.SetAttribute, box, "Reply", text)
 			end)
 		end)
 		box.Parent = ServerStorage

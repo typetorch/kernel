@@ -1533,7 +1533,7 @@ if MODES38.rehearsal then
 	GAME_ROOT_PROPS.PrivateServerOwnerId = 0
 	SMOKE.os = setmetatable({
 		time = function(t)
-			return if t then os.time(t) else 1766600000 - 300
+			return if t then os.time(t) else 1766600000 - 300 + (SMOKE.timeShift or 0)
 		end,
 	}, { __index = os })
 end
@@ -5168,8 +5168,23 @@ if MODES38.rehearsal then
 	check("rehearsal: the persisted value survives the swap", kept.ok and kept.value == "nonce-123")
 	local back = ask("swap", { assetId = 1001, artifactId = "aaaaaaa-111111" })
 	check("rehearsal: a swap back to the live build (the ticket's other build) runs", back.ok and running() == "aaaaaaa-111111")
+	local function eventKeys(): number
+		local n = 0
+		for key in dataStore.data do
+			if typeof(key) == "string" and string.sub(key, 1, 7) == "events/" then
+				n += 1
+			end
+		end
+		return n
+	end
+	local eventsBefore = eventKeys()
 	local stopped = ask("stop")
 	check("rehearsal: stop stops the generation", stopped.ok and running() == nil)
+	task.wait(0.2)
+	check("rehearsal: nothing goes to the prod event log after begin", eventKeys() == eventsBefore)
+	SMOKE.timeShift = 400 -- past the ticket's expiry
+	local late = ask("swap", { assetId = "1002" })
+	check("rehearsal: after the ticket expires nothing but status answers", not late.ok and string.find(tostring(late.error), "expired", 1, true) ~= nil and running() == nil)
 	check("rehearsal: the stored prod head is untouched", dataStore.data.heads.prod.assetId == 1001)
 	finish()
 end

@@ -98,7 +98,9 @@ under "Owners and owner switches" below.
   `swapTo`, a head admitted `rehearsal`, prod-channel payloads only on a prod branch) to `f` or `t` only,
   `persistSet` / `persistGet` (the persist store, to check a value crosses the swap) and `stop` (the generation's real
   stop). From `begin` on the server is a rehearsal server: its fleet heartbeats / reports / alerts, error reports and
-  debug bundles are off, and `workspace.TypeTorchTest` is true. Game code can write the attributes too, but can't sign
+  debug bundles are off (the fleet first hears it close, so it isn't counted lost), it writes nothing to the
+  deployment event log, and `workspace.TypeTorchTest` is true. A `rehearsal` admission stops counting when the ticket
+  expires (no later rollback to those heads). Game code can write the attributes too, but can't sign
   a ticket; the most it can do is read `status` (what the server itself already knows).
 - Deployment history and pins (0.2.0): every deploy message is recorded in the DataStore key `deployments`;
   `api:artifacts()` lists it, `api:pinArtifact(player, assetId)` holds a server on a known artifact until its branch
