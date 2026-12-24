@@ -34,6 +34,7 @@ local Signing = {}
 local DEPLOY_TAG = "tt1"
 local PIN_TAG = "tt1pin"
 local SETTINGS_TAG = "tt1settings"
+local REHEARSAL_TAG = "tt1rehearsal"
 
 -- Minimum seconds between two key asset reads, by reason. Rekey hints are unsigned (anyone in the universe can send
 -- one) and failed signatures can be provoked, so both are rate-limited; a hint inside the window is not lost (the
@@ -653,6 +654,24 @@ end
 
 function Signing.verifyPin(data): (boolean, string?, string?)
 	local canonical, why = Signing.pinCanonical(data)
+	if not canonical then
+		return false, why, nil
+	end
+	return Signing.verify(canonical, data.sig, data.sigF)
+end
+
+-- 0.5.11: the signed string of a swap rehearsal ticket ({j, f, t, x, n}): this server's JobId, the live build's and the
+-- candidate's asset ids, the expiry (unix seconds) and a one-time nonce. tt1rehearsal \n j \n f \n t \n x \n n.
+function Signing.rehearsalCanonical(fields): (string?, string?)
+	local j, f, t, x, n = plain(fields.j), decimal(fields.f), decimal(fields.t), decimal(fields.x), plain(fields.n)
+	if not (j and f and t and x and n) or j == "" or n == "" then
+		return nil, "missing or bad signed field (j, f, t, x, n)"
+	end
+	return table.concat({ REHEARSAL_TAG, j, f, t, x, n }, "\n"), nil
+end
+
+function Signing.verifyRehearsal(data): (boolean, string?, string?)
+	local canonical, why = Signing.rehearsalCanonical(data)
 	if not canonical then
 		return false, why, nil
 	end

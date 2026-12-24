@@ -1062,7 +1062,15 @@ end
 -- key is left as it is (nothing reads it).
 local eventCount = 0
 local eventJob: string? = nil
+local eventsMuted = false
+-- 0.5.11: a swap rehearsal server (signed ticket accepted) writes no events to the prod event log.
+function Registry.muteEvents()
+	eventsMuted = true
+end
 function Registry.logEvent(entry: { [string]: any })
+	if eventsMuted then
+		return
+	end
 	entry.at = entry.at or DateTime.now():ToIsoDate()
 	if not eventJob then
 		local jobId = game.JobId

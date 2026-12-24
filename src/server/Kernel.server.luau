@@ -672,6 +672,8 @@ end
 -- Heads a prod server may swap to, by table identity (fields can't fake it): "signed" (a verified deploy message or
 -- head), "bootstrap" (the stamped BootstrapHeads entry, or a stored head matching it), "pin" (a signed remote pin).
 local admitted: { [any]: string } = setmetatable({}, { __mode = "k" }) :: any
+-- 0.5.11: until when a "rehearsal" admission counts (the accepted ticket's expiry; 0 = none).
+local rehearsalUntil = 0
 
 local function admit(head, how: string)
 	admitted[head] = how
@@ -1672,6 +1674,10 @@ swapTo = function(head, reason: string, by: number?, announced: boolean?)
 	-- was just running when its replacement failed to start (auto-rollback); never for updates.
 	local how = admitted[head]
 	local blindOk = how == "blind" and ((reason == "boot" and lastGeneration == nil) or reason == "auto-rollback")
+	-- 0.5.11: a "rehearsal" head (signed ticket) counts only while its ticket hasn't expired.
+	if how == "rehearsal" and os.time() > rehearsalUntil then
+		how = nil
+	end
 	if signedOnly and (not how or (how == "blind" and not blindOk)) then
 		refuse("swap", if how == "blind" then "an unverified head after boot" else "not a signed head", { reason = reason, assetId = head.assetId, artifactId = head.artifactId })
 		return { ok = false, reason = reason, assetId = head.assetId, artifactId = head.artifactId, error = "refused: not signed", stage = "gate" }
@@ -2661,7 +2667,7 @@ local function lkgCandidates(exclude: number?): { any }
 		if current and head.assetId == current.artifact.assetId then
 			return
 		end
-		if signedOnly and not admitted[head] then
+		if signedOnly and (not admitted[head] or (admitted[head] == "rehearsal" and os.time() > rehearsalUntil)) then
 			return
 		end
 		seen[head.assetId] = true
@@ -4201,6 +4207,215 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 		end
 	end)
 	command.Parent = TextChatService
+end
+
+-- 0.5.11 SWAP REHEARSAL (cli rehearsal.ts, protocol 2): the CLI's rehearsal runs Game Server API tasks on a Team Test
+-- server it started. Those task threads are SANDBOXED (live 2026-12-24): they can't require the kernel's modules or
+-- invoke a BindableFunction, but they can set attributes. So the transport is a Configuration,
+-- ServerStorage.TypeTorchRehearsal: the task writes the JSON attribute `Request` ({id, action, args}), the kernel
+-- answers in `Reply` ({id, ok, ...}).
+-- SAFETY: a Team Test server looks like a live reserved server (IsStudio false, PrivateServerId set, owner 0), and game
+-- code can write attributes too, so the gate is a TICKET signed with this place's prod keys (Signing.verifyRehearsal:
+-- main key, or the fallback key before the key asset loads), bound to this server's JobId, the two builds (the live
+-- build `f` and the candidate `t`), an expiry at most 15 minutes ahead and a one-time nonce. Without an accepted
+-- ticket only "status" answers. After "begin" accepts one: "swap" (the real swapTo, a head admitted "rehearsal") takes
+-- only those two asset ids, plus "persistSet" / "persistGet" and "stop"; the server is a rehearsal server from then on:
+-- fleet heartbeats, reports, alerts, error reports and debug bundles are off (Fleet/Errors/Bundle inactive), and
+-- workspace:GetAttribute("TypeTorchTest") is true. The Configuration exists only on non-public servers (Team Test
+-- servers read as "reserved"; Studio too) and never replicates (ServerStorage).
+do
+	local REHEARSAL_NAME = "TypeTorchRehearsal"
+	local REHEARSAL_PROTOCOL = 2
+	local REHEARSAL_PERSIST_KEY = "__typetorchRehearsal"
+	local MAX_TICKET_SECONDS = 15 * 60
+	local ticket = nil -- the accepted ticket: { f, t, x }
+	local usedNonces = {}
+	-- Asset ids travel as decimal strings in replies (HttpService:JSONEncode may round 15-digit numbers); requests may
+	-- send either.
+	local function idText(id: any): string?
+		return if typeof(id) == "number" then string.format("%d", id) else nil
+	end
+	local function idOf(value: any): number?
+		local id = if typeof(value) == "string" and string.match(value, "^%d+$") then tonumber(value) else value
+		return if typeof(id) == "number" and id > 0 and id % 1 == 0 then id else nil
+	end
+
+	local function rehearsalStatus()
+		return {
+			ok = true,
+			v = REHEARSAL_PROTOCOL,
+			kernel = Constants.KERNEL_VERSION,
+			branch = myBranch,
+			generation = current and current.name or nil,
+			artifactId = current and current.artifact.id or nil,
+			assetId = current and idText(current.artifact.assetId) or nil,
+			stopDeadline = Constants.STOP_DEADLINE,
+			readyTimeout = Constants.READY_TIMEOUT,
+			busy = busy or pendingHead ~= nil,
+			active = ticket ~= nil,
+		}
+	end
+
+	local function accept(data)
+		if ticket then
+			return { ok = false, error = "a rehearsal already began on this server" }
+		end
+		if typeof(data) ~= "table" then
+			return { ok = false, error = "no ticket" }
+		end
+		if data.j ~= game.JobId then
+			return { ok = false, error = "the ticket is for another server" }
+		end
+		local now = os.time()
+		if typeof(data.x) ~= "number" or data.x <= now or data.x > now + MAX_TICKET_SECONDS then
+			return { ok = false, error = "the ticket is expired or too far ahead" }
+		end
+		if typeof(data.n) ~= "string" or usedNonces[data.n] then
+			return { ok = false, error = "the ticket was used already" }
+		end
+		local valid, why = Signing.verifyRehearsal(data)
+		if not valid then
+			local _, changed = Signing.refresh("failure")
+			if changed then
+				valid, why = Signing.verifyRehearsal(data)
+			end
+		end
+		if not valid then
+			warn(`[TypeTorch] refused a rehearsal ticket ({data.f} -> {data.t}): {why}`)
+			return { ok = false, error = `the ticket is not signed with this place's keys: {why}` }
+		end
+		usedNonces[data.n] = true
+		ticket = { f = data.f, t = data.t, x = data.x }
+		rehearsalUntil = data.x
+		-- A rehearsal server from here on: nothing it does reaches the fleet, error logs, bundles or the deployment event
+		-- log as a prod server. The fleet hears it close (not lost) first.
+		Registry.muteEvents()
+		pcall(Fleet.closing, 2)
+		Fleet.configure({ active = false })
+		if Errors then
+			Errors.configure({ active = false })
+		end
+		if Bundle then
+			Bundle.configure({ active = false })
+		end
+		workspace:SetAttribute("TypeTorchTest", true)
+		print(`[TypeTorch] rehearsal began: {data.f} -> {data.t} until {data.x}`)
+		return { ok = true }
+	end
+
+	local function handle(action: any, args: any)
+		args = if typeof(args) == "table" then args else {}
+		if action == "status" then
+			return rehearsalStatus()
+		elseif action == "begin" then
+			return accept(args.ticket)
+		end
+		if not ticket then
+			return { ok = false, error = "no rehearsal began on this server (begin with a signed ticket first)" }
+		end
+		if os.time() > ticket.x then
+			return { ok = false, error = "the rehearsal ticket expired" }
+		end
+		if action == "swap" then
+			local assetId = idOf(args.assetId)
+			if assetId == nil or (assetId ~= ticket.f and assetId ~= ticket.t) then
+				return { ok = false, error = "the ticket names other builds" }
+			end
+			local head = admit({
+				assetId = assetId,
+				artifactId = if typeof(args.artifactId) == "string" then args.artifactId else nil,
+				seq = appliedSeq,
+				branch = myBranch,
+				channel = branchChannelOf(myBranch),
+				-- A prod branch takes only prod-channel payloads, as its live servers do.
+				requireChannel = if requiresSignatures(myBranch) then "prod" else nil,
+			}, "rehearsal")
+			-- Wait out a running or queued swap (the boot swap) instead of queuing behind it.
+			local waitUntil = os.clock() + 30
+			while (busy or pendingHead ~= nil) and os.clock() < waitUntil do
+				task.wait(0.2)
+			end
+			if busy or pendingHead ~= nil then
+				return { ok = false, error = "another swap is still running after 30 s" }
+			end
+			local started = os.clock()
+			local report = swapTo(head, "rehearsal")
+			return {
+				ok = report.ok == true,
+				error = report.error or (report.queued and "another swap is running") or nil,
+				seconds = os.clock() - started,
+				loadSeconds = report.loadSeconds,
+				swapSeconds = report.swapSeconds,
+				stopSeconds = report.stopSeconds,
+				generation = report.generation,
+			}
+		elseif action == "persistSet" then
+			if typeof(args.key) ~= "string" then
+				return { ok = false, error = "bad key" }
+			end
+			local store = Api.persistPeek(REHEARSAL_PERSIST_KEY)
+			if typeof(store) ~= "table" then
+				store = {}
+				Api.persistPoke(REHEARSAL_PERSIST_KEY, store)
+			end
+			store[args.key] = args.value
+			return { ok = true }
+		elseif action == "persistGet" then
+			local store = Api.persistPeek(REHEARSAL_PERSIST_KEY)
+			return { ok = true, value = if typeof(store) == "table" and typeof(args.key) == "string" then store[args.key] else nil }
+		elseif action == "stop" then
+			if busy then
+				return { ok = false, error = "a swap is running" }
+			end
+			local generation = current
+			if not generation then
+				return { ok = false, error = "nothing is running" }
+			end
+			busy = true
+			local ok, seconds = pcall(stopGeneration, generation, { reason = "rehearsal" })
+			dropReportListeners(generation)
+			current = nil
+			replicatedRoot:SetAttribute("ActiveGeneration", nil)
+			busy = false
+			return { ok = ok, seconds = if ok then seconds else nil, error = if ok then nil else tostring(seconds) }
+		end
+		return { ok = false, error = `unknown action {tostring(action)}` }
+	end
+
+	if serverType() ~= "public" then
+		local box = Instance.new("Configuration")
+		box.Name = REHEARSAL_NAME
+		box:SetAttribute("Protocol", REHEARSAL_PROTOCOL)
+		box:SetAttribute("Kernel", Constants.KERNEL_VERSION)
+		local handling = false
+		box:GetAttributeChangedSignal("Request"):Connect(function()
+			local raw = box:GetAttribute("Request")
+			if typeof(raw) ~= "string" or #raw > 8000 then
+				return
+			end
+			local decoded, request = pcall(HttpService.JSONDecode, HttpService, raw)
+			if not decoded or typeof(request) ~= "table" or (typeof(request.id) ~= "string" and typeof(request.id) ~= "number") then
+				return
+			end
+			if handling then
+				box:SetAttribute("Reply", HttpService:JSONEncode({ id = request.id, ok = false, error = "busy with another request" }))
+				return
+			end
+			handling = true
+			task.spawn(function()
+				local ok, result = pcall(handle, request.action, request.args)
+				handling = false
+				local reply = if ok and typeof(result) == "table" then result else { ok = false, error = tostring(result) }
+				reply.id = request.id
+				local encoded, text = pcall(HttpService.JSONEncode, HttpService, reply)
+				if not encoded or #text > 50000 then
+					text = HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable or too large" })
+				end
+				pcall(box.SetAttribute, box, "Reply", text)
+			end)
+		end)
+		box.Parent = ServerStorage
+	end
 end
 
 -- Boot ---------------------------------------------------------------------------------------------------------------
