@@ -4203,6 +4203,108 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 	command.Parent = TextChatService
 end
 
+-- 0.5.11 SWAP REHEARSAL (cli rehearsal.ts, protocol v1): ServerStorage.TypeTorchRehearsal, a BindableFunction the CLI's
+-- rehearsal task drives on a server it started: "status", "swap" (the REAL swap path, swapTo, with a head admitted
+-- "rehearsal"), "persistSet" / "persistGet" (a value in the kernel's persist store, under its own key, to check it
+-- crosses the swap) and "stop" (the current generation's real stop, hard stop included).
+-- SAFETY: a "rehearsal" admission passes swapTo's signature gate, so the hook exists only where rehearsalAllowed() is
+-- true, which is never a live server: Studio only for now. Team Test servers started through the Game Server API join
+-- once a live probe shows a property that sets them apart from live servers (the CLI's prepare task reports
+-- IsStudio/PrivateServerId/PlaceVersion); until then the CLI falls back to its classic test. Clients can't reach it
+-- (ServerStorage never replicates), and every call checks rehearsalAllowed() again.
+-- (A do block: the chunk is at Luau's 200-local limit.)
+do
+	local REHEARSAL_HOOK = "TypeTorchRehearsal"
+	local REHEARSAL_PERSIST_KEY = "__typetorchRehearsal"
+
+	local function rehearsalAllowed(): boolean
+		return RunService:IsStudio()
+	end
+
+	local function rehearsalInvoke(action: any, args: any)
+		if not rehearsalAllowed() then
+			return { ok = false, error = "rehearsal is off on this server" }
+		end
+		args = if typeof(args) == "table" then args else {}
+		if action == "status" then
+			return {
+				ok = true,
+				v = 1,
+				kernel = Constants.KERNEL_VERSION,
+				branch = myBranch,
+				generation = current and current.name or nil,
+				artifactId = current and current.artifact.id or nil,
+				assetId = current and current.artifact.assetId or nil,
+				stopDeadline = Constants.STOP_DEADLINE,
+				readyTimeout = Constants.READY_TIMEOUT,
+			}
+		elseif action == "swap" then
+			if typeof(args.assetId) ~= "number" then
+				return { ok = false, error = "bad asset id" }
+			end
+			local head = admit({
+				assetId = args.assetId,
+				artifactId = if typeof(args.artifactId) == "string" then args.artifactId else nil,
+				seq = appliedSeq,
+				branch = myBranch,
+				channel = branchChannelOf(myBranch),
+				requireChannel = if args.requireChannel == "prod" then "prod" else nil,
+			}, "rehearsal")
+			local started = os.clock()
+			local report = swapTo(head, "rehearsal")
+			return {
+				ok = report.ok == true,
+				error = report.error or (report.queued and "another swap is running") or nil,
+				seconds = os.clock() - started,
+				loadSeconds = report.loadSeconds,
+				swapSeconds = report.swapSeconds,
+				stopSeconds = report.stopSeconds,
+				generation = report.generation,
+			}
+		elseif action == "persistSet" then
+			if typeof(args.key) ~= "string" then
+				return { ok = false, error = "bad key" }
+			end
+			local store = Api.persistPeek(REHEARSAL_PERSIST_KEY)
+			if typeof(store) ~= "table" then
+				store = {}
+				Api.persistPoke(REHEARSAL_PERSIST_KEY, store)
+			end
+			store[args.key] = args.value
+			return { ok = true }
+		elseif action == "persistGet" then
+			local store = Api.persistPeek(REHEARSAL_PERSIST_KEY)
+			return { ok = true, value = if typeof(store) == "table" and typeof(args.key) == "string" then store[args.key] else nil }
+		elseif action == "stop" then
+			if busy then
+				return { ok = false, error = "a swap is running" }
+			end
+			local generation = current
+			if not generation then
+				return { ok = false, error = "nothing is running" }
+			end
+			busy = true
+			local ok, seconds = pcall(stopGeneration, generation, { reason = "rehearsal" })
+			dropReportListeners(generation)
+			current = nil
+			replicatedRoot:SetAttribute("ActiveGeneration", nil)
+			busy = false
+			return { ok = ok, seconds = if ok then seconds else nil, error = if ok then nil else tostring(seconds) }
+		end
+		return { ok = false, error = `unknown action {tostring(action)}` }
+	end
+
+	if rehearsalAllowed() then
+		local hook = Instance.new("BindableFunction")
+		hook.Name = REHEARSAL_HOOK
+		hook.OnInvoke = function(action, args)
+			local ok, result = pcall(rehearsalInvoke, action, args)
+			return if ok then result else { ok = false, error = tostring(result) }
+		end
+		hook.Parent = ServerStorage
+	end
+end
+
 -- Boot ---------------------------------------------------------------------------------------------------------------
 
 Players.PlayerAdded:Connect(function(player)

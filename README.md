@@ -87,6 +87,12 @@ under "Owners and owner switches" below.
 
 ## What it does, by version
 
+- Swap rehearsal hook (0.5.11): `ServerStorage.TypeTorchRehearsal`, a server-only BindableFunction the CLI's swap
+  rehearsal (`typetorch test --cloud`, cli `rehearsal.ts`, protocol v1) drives: `status`, `swap` (the real `swapTo`,
+  with a head admitted `rehearsal`), `persistSet` / `persistGet` (a value in the persist store, to check it crosses the
+  swap) and `stop` (the generation's real stop). It passes the prod signature gate, so it exists **only in Studio** for
+  now; Team Test servers started through the Game Server API join once a live probe shows what sets them apart from
+  live servers. Without it the CLI runs its classic test.
 - Deployment history and pins (0.2.0): every deploy message is recorded in the DataStore key `deployments`;
   `api:artifacts()` lists it, `api:pinArtifact(player, assetId)` holds a server on a known artifact until its branch
   gets a newer deploy, and `api:newServer(player, branch, assetId?)` opens a reserved server pinned to one.

@@ -33,6 +33,12 @@ function Api.persistPeek(key: string)
 	return persistStore[key]
 end
 
+-- 0.5.11 (swap rehearsal): sets the raw persist value under `key`, for the kernel's rehearsal hook only (it puts a known
+-- value in the store before a rehearsed swap and reads it back after). Not on the generation API.
+function Api.persistPoke(key: string, value: any)
+	persistStore[key] = value
+end
+
 -- 0.3.8: runs fn() on a KERNEL thread (services.onKernel), so stopping or hard-stopping `generation` never kills it:
 -- the fix for a library call (a ProfileStore load, save or release) that a swap's hard stop would cut off halfway.
 -- The job keeps the old generation's closures alive until it ends. done(ok, result) runs on the kernel thread, only
