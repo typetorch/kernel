@@ -157,6 +157,18 @@ local Registry = require(script.Parent.Registry)
 -- Audit S2.1: the private record writer and reader, captured before any payload runs (game code can replace module
 -- fields; a replaced setPrivateBranch would be handed privateRecords.mac).
 privateRecords.write, privateRecords.read = Registry.setPrivateBranch, Registry.privateOverride
+-- 0.5.15: a server that accepted a branch ticket (preview) stores no private record (its branch, a pin, a reserved
+-- server's branch) for the rest of its life: the ticket's branch never outlives the server.
+do
+	local writePrivate = privateRecords.write
+	privateRecords.frozen = false
+	privateRecords.write = function(...)
+		if privateRecords.frozen then
+			return false, "this server runs a preview branch ticket; it stores no private record"
+		end
+		return writePrivate(...)
+	end
+end
 local Transport = require(script.Parent.Transport)
 
 -- 0.3.2: Fleet.luau is a new file. A place project that lists the kernel's files one by one and doesn't map it yet (an
@@ -4276,12 +4288,18 @@ end
 -- fleet heartbeats, reports, alerts, error reports and debug bundles are off (Fleet/Errors/Bundle inactive), and
 -- workspace:GetAttribute("TypeTorchTest") is true. The Configuration exists only on non-public servers (Team Test
 -- servers read as "reserved"; Studio too) and never replicates (ServerStorage).
+-- 0.5.15 BRANCH TICKETS (`typetorch preview <branch>`): a ticket may also sign `b` (Signing: tag tt1rehearsal2, so a
+-- `b` can't be added to or dropped from a signed ticket). Its "swap" to `t` then takes the candidate UNDER BRANCH b: this
+-- server's branch becomes b for the swap (name, channel, rules; b's own requireChannel: a prod-channel branch still
+-- takes only prod-channel payloads, a dev branch takes dev builds as a reserved dev server does), never stored (no
+-- private record, no stored head). A swap to `f` goes back under the server's own branch. Everything else about the
+-- ticket is unchanged (prod keys, JobId, the two builds, expiry, nonce, non-public servers only).
 do
 	local REHEARSAL_NAME = "TypeTorchRehearsal"
 	local REHEARSAL_PROTOCOL = 2
 	local REHEARSAL_PERSIST_KEY = "__typetorchRehearsal"
 	local MAX_TICKET_SECONDS = 15 * 60
-	local ticket = nil -- the accepted ticket: { f, t, x }
+	local ticket = nil -- the accepted ticket: { f, t, x, b?, home, homeSeq } (this server's branch and seq when it began)
 	local usedNonces = {}
 	-- Asset ids travel as decimal strings in replies (HttpService:JSONEncode may round 15-digit numbers); requests may
 	-- send either.
@@ -4306,6 +4324,9 @@ do
 			readyTimeout = Constants.READY_TIMEOUT,
 			busy = busy or pendingHead ~= nil,
 			active = ticket ~= nil,
+			-- 0.5.15: takes branch tickets (`b`); the protocol number stays 2 (plain tickets are unchanged).
+			branchTickets = true,
+			ticketBranch = ticket and ticket.b or nil,
 		}
 	end
 
@@ -4338,7 +4359,11 @@ do
 			return { ok = false, error = `the ticket is not signed with this place's keys: {why}` }
 		end
 		usedNonces[data.n] = true
-		ticket = { f = data.f, t = data.t, x = data.x }
+		-- Signing.verifyRehearsal checked `b` (when present) as part of the signed string.
+		ticket = { f = data.f, t = data.t, x = data.x, b = if typeof(data.b) == "string" then data.b else nil, home = myBranch, homeSeq = appliedSeq }
+		if ticket.b ~= nil then
+			privateRecords.frozen = true
+		end
 		rehearsalUntil = data.x
 		-- A rehearsal server from here on: nothing it does reaches the fleet, error logs, bundles or the deployment event
 		-- log as a prod server. The fleet hears it close (not lost) first.
@@ -4352,7 +4377,7 @@ do
 			Bundle.configure({ active = false })
 		end
 		workspace:SetAttribute("TypeTorchTest", true)
-		print(`[TypeTorch] rehearsal began: {data.f} -> {data.t} until {data.x}`)
+		print(`[TypeTorch] rehearsal began: {data.f} -> {data.t}{if ticket.b then ` on branch {ticket.b}` else ""} until {data.x}`)
 		return { ok = true }
 	end
 
@@ -4781,14 +4806,31 @@ do
 			if assetId == nil or (assetId ~= ticket.f and assetId ~= ticket.t) then
 				return { ok = false, error = "the ticket names other builds" }
 			end
+			-- 0.5.15: the candidate of a branch ticket runs under the signed branch b; the live build under the server's own.
+			local branch = if ticket.b ~= nil and assetId == ticket.t then ticket.b else (ticket.home or myBranch)
+			-- seq orders later deploys of that branch on this server. Back home: the seq the server had when the ticket
+			-- began. Under b: on a branch that takes only signed builds, its signed head's seq (an unsigned seq could reopen
+			-- old signed deploys or shut out new ones); on a dev branch the head's seq the CLI sends (dev rules anyway).
+			local seq
+			if branch == myBranch then
+				seq = appliedSeq
+			elseif branch == ticket.home then
+				seq = ticket.homeSeq
+			elseif requiresSignatures(branch) then
+				local signed = signedHead(branch)
+				seq = if signed and typeof(signed.seq) == "number" then signed.seq else 0
+			else
+				local seqArg = args.seq
+				seq = if typeof(seqArg) == "number" and seqArg >= 0 and seqArg % 1 == 0 and seqArg <= 2 ^ 53 then seqArg else 0
+			end
 			local head = admit({
 				assetId = assetId,
 				artifactId = if typeof(args.artifactId) == "string" then args.artifactId else nil,
-				seq = appliedSeq,
-				branch = myBranch,
-				channel = branchChannelOf(myBranch),
+				seq = seq,
+				branch = branch,
+				channel = branchChannelOf(branch),
 				-- A prod branch takes only prod-channel payloads, as its live servers do.
-				requireChannel = if requiresSignatures(myBranch) then "prod" else nil,
+				requireChannel = if requiresSignatures(branch) then "prod" else nil,
 			}, "rehearsal")
 			-- Wait out a running or queued swap (the boot swap) instead of queuing behind it.
 			local waitUntil = os.clock() + 30
@@ -4799,7 +4841,14 @@ do
 				return { ok = false, error = "another swap is still running after 30 s" }
 			end
 			local started = os.clock()
+			local old = { myBranch, appliedSeq }
+			myBranch, appliedSeq = branch, seq
 			local report = swapTo(head, "rehearsal")
+			if not report.ok then
+				-- Failed (even at "start", where the old generation is gone and a last-known-good restore follows): back to
+				-- the server's branch, so the restore picks from its builds, never from b's.
+				myBranch, appliedSeq = old[1], old[2]
+			end
 			return {
 				ok = report.ok == true,
 				error = report.error or (report.queued and "another swap is running") or nil,
@@ -4850,6 +4899,7 @@ do
 		box:SetAttribute("Protocol", REHEARSAL_PROTOCOL)
 		box:SetAttribute("Twin", 1)
 		box:SetAttribute("Kernel", Constants.KERNEL_VERSION)
+		box:SetAttribute("BranchTickets", true) -- preview branch tickets (0.5.15)
 		-- 0.5.13: a twinPut request and a twinRead reply carry Twin.CHUNK base64 characters; JSON may escape "/" as
 		-- "\/", so allow twice that (still under the 3 MB attributes checked live).
 		-- One table (the kernel chunk is near Luau's 200-local limit).

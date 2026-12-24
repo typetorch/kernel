@@ -488,6 +488,32 @@ return function(check: (string, boolean) -> (), helpers)
 	local rehearsalAsTwin = table.clone(capture)
 	rehearsalAsTwin.sig = ticket.sig
 	check("twin: a rehearsal signature is no twin signature", not (Signing.verifyTwin(rehearsalAsTwin)))
+	-- 0.5.15 branch tickets (tt1rehearsal2, `b`; CLI signRehearsalDual with b = "dev", same test keys).
+	local branchTicket = table.clone(ticket)
+	branchTicket.b = "dev"
+	branchTicket.sig = "E6yWHIGjGXEHrRWznQepBjOcy+T0ZLLLOQNwarW0HKKNowoKP+pi5ZVRhLCafNhs8sQ6D94GIf6Y9uHKymNLCQ=="
+	branchTicket.sigF = "geGGRXRM0nxpn4lEQzFMGb7ya20IyMjFMRglbKA74m00tOVzUg+gnMRZUMGSULdSXd1wsnqfyp0uvasw8JW7Dw=="
+	check(
+		"branch ticket canonical",
+		Signing.rehearsalCanonical(branchTicket) == "tt1rehearsal2\n5f0c1a2b-0000-4000-8000-000000000001\n75420456542441\n134192491895548\n1766600000\na1b2c3d4e5f60718\ndev"
+	)
+	check("branch ticket: sig verifies", (Signing.verifyRehearsal(branchTicket)))
+	for _, field in { "j", "f", "t", "x", "n", "b" } do
+		local changed = table.clone(branchTicket)
+		changed[field] = if typeof(branchTicket[field]) == "number" then branchTicket[field] + 1 else branchTicket[field] .. "0"
+		check(`branch ticket: another {field} refused`, not (Signing.verifyRehearsal(changed)))
+	end
+	local dropped = table.clone(branchTicket)
+	dropped.b = nil
+	check("branch ticket: b dropped refused (no downgrade to a plain ticket)", not (Signing.verifyRehearsal(dropped)))
+	local added = table.clone(ticket)
+	added.b = "dev"
+	check("plain ticket: b added refused", not (Signing.verifyRehearsal(added)))
+	for _, bad in { "", string.rep("a", 65), "de\nv", "de\tv", 5, true } do
+		local changed = table.clone(branchTicket)
+		changed.b = bad
+		check(`branch ticket canonical refuses b = {tostring(bad):gsub("%c", "?")}`, Signing.rehearsalCanonical(changed) == nil)
+	end
 
 	Signing._reset()
 end

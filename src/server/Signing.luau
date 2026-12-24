@@ -38,6 +38,8 @@ local SETTINGS_TAG = "tt1settings"
 local REHEARSAL_TAG = "tt1rehearsal"
 local TWIN_TAG = "tt1twin"
 local SOFT_TAG = "tt1ss"
+-- 0.5.15: a ticket that also names the branch the server takes the candidate under (`b`, preview).
+local REHEARSAL_BRANCH_TAG = "tt1rehearsal2"
 
 -- Minimum seconds between two key asset reads, by reason. Rekey hints are unsigned (anyone in the universe can send
 -- one) and failed signatures can be provoked, so both are rate-limited; a hint inside the window is not lost (the
@@ -675,12 +677,22 @@ end
 
 -- 0.5.11: the signed string of a swap rehearsal ticket ({j, f, t, x, n}): this server's JobId, the live build's and the
 -- candidate's asset ids, the expiry (unix seconds) and a one-time nonce. tt1rehearsal \n j \n f \n t \n x \n n.
+-- 0.5.15: a ticket with `b` (the branch the server takes the candidate under; `typetorch preview`) is signed under its
+-- own tag, tt1rehearsal2 \n j \n f \n t \n x \n n \n b, so neither form verifies as the other: a `b` can't be added to
+-- or dropped from a signed ticket. b: 1-64 characters, no control characters (the kernel's branch rule).
 function Signing.rehearsalCanonical(fields): (string?, string?)
 	local j, f, t, x, n = plain(fields.j), decimal(fields.f), decimal(fields.t), decimal(fields.x), plain(fields.n)
 	if not (j and f and t and x and n) or j == "" or n == "" then
 		return nil, "missing or bad signed field (j, f, t, x, n)"
 	end
-	return table.concat({ REHEARSAL_TAG, j, f, t, x, n }, "\n"), nil
+	if fields.b == nil then
+		return table.concat({ REHEARSAL_TAG, j, f, t, x, n }, "\n"), nil
+	end
+	local b = fields.b
+	if typeof(b) ~= "string" or #b == 0 or #b > 64 or string.find(b, "%c") then
+		return nil, "bad signed field b (a branch: 1-64 characters, no control characters)"
+	end
+	return table.concat({ REHEARSAL_BRANCH_TAG, j, f, t, x, n, b }, "\n"), nil
 end
 
 function Signing.verifyRehearsal(data): (boolean, string?, string?)

@@ -1651,7 +1651,15 @@ end
 -- tasks: ServerStorage.TypeTorchRehearsal Request/Reply attributes, a ticket signed with the test keys (REH1 for this
 -- JobId, REH2 for another), the clock fixed so the ticket's expiry (1766600000) is 5 minutes ahead.
 MODES38.rehearsal = table.find(process.args, "--rehearsal") ~= nil
-if MODES38.rehearsal then
+-- `--rehearsal-branch` (0.5.15): the same server with a BRANCH ticket (REH3: b = "dev", t = C, the dev-channel build):
+-- the swap takes C under dev (name, channel, rules), never stored. `--rehearsal-branch-prod`: REH4 names b = "prod" (a
+-- prod-channel branch) with the same dev-channel C: prod rules still refuse it.
+MODES38.rehearsalBranch = table.find(process.args, "--rehearsal-branch") ~= nil
+MODES38.rehearsalBranchProd = table.find(process.args, "--rehearsal-branch-prod") ~= nil
+if MODES38.rehearsalBranch then
+	dataStore.data.settings = deepCopy(SMOKE.settings.switch) -- an owner (UserId 1) who may /tt branch
+end
+if MODES38.rehearsal or MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
 	GAME_ROOT_PROPS.PrivateServerId = "ps-rehearse"
 	GAME_ROOT_PROPS.PrivateServerOwnerId = 0
 	SMOKE.os = setmetatable({
@@ -2356,7 +2364,7 @@ local function finish()
 	check(`no unexpected errors on kernel threads{if #unexpected > 0 then ": " .. unexpected[1] else ""}`, #unexpected == 0)
 	check(`no swap ran on a thread its own stopped generation owned (busy-flag hazard){if #hazards > 0 then ": " .. hazards[1] else ""}`, #hazards == 0)
 	check("the kernel never used a MemoryStore sorted map (0.3.2: fleet status and reports are API only)", #sortedMapRequests == 0)
-	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac and not MODES38.softShutdown then
+	if not FLEET_MODE and not SWITCH_MODE and not FALLBACK_FLEET and not ACCESS_MODE and not MODES38.errors and not MODES38.perf and not MODES38.adopt and not MODES38.remoteDebug and not MODES38.bundle and not MODES38.bundleClean and not MODES38.privateNomac and not MODES38.softShutdown and not MODES38.rehearsalBranch then
 		check("no HTTP request without settings.fleet", #httpRequests == 0)
 	end
 	local leaked = false
@@ -2382,7 +2390,7 @@ local function finish()
 			end
 		end
 	end
-	local mode = if MODES38.blindNoFallback then "--blind-nofallback" elseif MODES38.blindPeer then "--blind-peer" elseif MODES38.blindBackup then "--blind-backup" elseif MODES38.blindBackupFail then "--blind-backup-fail" elseif MODES38.privateMac then "--private-mac" elseif MODES38.privateNomac then "--private-nomac" elseif MODES38.privateBadmac then "--private-badmac" elseif MODES38.privateNokey then "--private-nokey" elseif MODES38.bundleClean then "--bundle-clean" elseif MODES38.bundle then "--bundle" elseif MODES38.remoteDebug then "--remote-debug" elseif MODES38.errors then "--errors" elseif MODES38.perf then "--perf" elseif MODES38.adopt then "--adopt" elseif MODES38.rollbackPrev then "--rollback-prev" elseif MODES38.detached then "--detached" elseif MODES38.settings then "--settings" elseif MODES38.settingsMissing then "--settings-missing" elseif MODES38.messaging then "--messaging" elseif MODES38.messagingStudio then "--messaging-studio" elseif MODES38.messagingMissing then "--messaging-missing" elseif MODES38.clientBoot then "--client-boot" elseif MODES38.clientOwn then "--client-own" elseif FALLBACK_MODE then "--fallback" elseif DEV_MODE then "--dev" elseif VIP_MODE then "--vip" elseif BOOTSTRAP_ONLY_MODE then "--bootstrap-only" elseif BOOTSTRAP_MODE then "--bootstrap" elseif BLIND_MODE then "--blind" elseif EMPTY_MODE then "--empty" elseif STUDIO_MODE then "--studio-local" elseif HEALTH_MODE then "--health" elseif HEALTH_PROD_MODE then "--health-prod" elseif LKG_BOOT_MODE then "--lkg-boot" elseif CLIENT_MODE then "--client" elseif FLEET_MODE then "--fleet" elseif SWITCH_MODE then "--switch" elseif DURABLE_MODE then "--durable" elseif HOLD_MODE then "--hold" elseif HOLD_OPTOUT_MODE then "--hold-optout" elseif PEERS_MODE then "--peers" elseif PEERS_UNTRUSTED_MODE then "--peers-untrusted" elseif BACKUP_MODE then "--backup" elseif RECOVER_MODE then "--recover" elseif TELEPORT_MODE then "--teleport" elseif BOUNCE_MODE then "--bounce" elseif MIDSWAP_MODE then "--mid-swap" elseif CLIENT_FAIL_MODE then "--client-fail" elseif KERNEL_CRASH_MODE then "--kernel-crash" elseif HEADS_CAP_MODE then "--heads-cap" elseif ACCESS_MODE then "--access" elseif MODES38.rehearsal then "--rehearsal" elseif MODES38.twin then "--twin" elseif HEALTH_CONFIG_MODE then "--health-config" elseif HEALTH_MISSING_MODE then "--health-missing" elseif BOOT_SCENARIO then `--boot-scenario {BOOT_SCENARIO}` else "public server"
+	local mode = if MODES38.blindNoFallback then "--blind-nofallback" elseif MODES38.blindPeer then "--blind-peer" elseif MODES38.blindBackup then "--blind-backup" elseif MODES38.blindBackupFail then "--blind-backup-fail" elseif MODES38.privateMac then "--private-mac" elseif MODES38.privateNomac then "--private-nomac" elseif MODES38.privateBadmac then "--private-badmac" elseif MODES38.privateNokey then "--private-nokey" elseif MODES38.bundleClean then "--bundle-clean" elseif MODES38.bundle then "--bundle" elseif MODES38.remoteDebug then "--remote-debug" elseif MODES38.errors then "--errors" elseif MODES38.perf then "--perf" elseif MODES38.adopt then "--adopt" elseif MODES38.rollbackPrev then "--rollback-prev" elseif MODES38.detached then "--detached" elseif MODES38.settings then "--settings" elseif MODES38.settingsMissing then "--settings-missing" elseif MODES38.messaging then "--messaging" elseif MODES38.messagingStudio then "--messaging-studio" elseif MODES38.messagingMissing then "--messaging-missing" elseif MODES38.clientBoot then "--client-boot" elseif MODES38.clientOwn then "--client-own" elseif FALLBACK_MODE then "--fallback" elseif DEV_MODE then "--dev" elseif VIP_MODE then "--vip" elseif BOOTSTRAP_ONLY_MODE then "--bootstrap-only" elseif BOOTSTRAP_MODE then "--bootstrap" elseif BLIND_MODE then "--blind" elseif EMPTY_MODE then "--empty" elseif STUDIO_MODE then "--studio-local" elseif HEALTH_MODE then "--health" elseif HEALTH_PROD_MODE then "--health-prod" elseif LKG_BOOT_MODE then "--lkg-boot" elseif CLIENT_MODE then "--client" elseif FLEET_MODE then "--fleet" elseif SWITCH_MODE then "--switch" elseif DURABLE_MODE then "--durable" elseif HOLD_MODE then "--hold" elseif HOLD_OPTOUT_MODE then "--hold-optout" elseif PEERS_MODE then "--peers" elseif PEERS_UNTRUSTED_MODE then "--peers-untrusted" elseif BACKUP_MODE then "--backup" elseif RECOVER_MODE then "--recover" elseif TELEPORT_MODE then "--teleport" elseif BOUNCE_MODE then "--bounce" elseif MIDSWAP_MODE then "--mid-swap" elseif CLIENT_FAIL_MODE then "--client-fail" elseif KERNEL_CRASH_MODE then "--kernel-crash" elseif HEADS_CAP_MODE then "--heads-cap" elseif ACCESS_MODE then "--access" elseif MODES38.rehearsal then "--rehearsal" elseif MODES38.twin then "--twin" elseif MODES38.rehearsalBranchProd then "--rehearsal-branch-prod" elseif MODES38.rehearsalBranch then "--rehearsal-branch" elseif HEALTH_CONFIG_MODE then "--health-config" elseif HEALTH_MISSING_MODE then "--health-missing" elseif BOOT_SCENARIO then `--boot-scenario {BOOT_SCENARIO}` else "public server"
 	print(`{passes} passed, {failures} failed ({mode})`)
 	process.exit(if failures == 0 then 0 else 1)
 end
@@ -5652,6 +5660,111 @@ if MODES38.twin then
 	finish()
 end
 
+if MODES38.rehearsalBranch or MODES38.rehearsalBranchProd then
+	check("rehearsal-branch: a reserved prod server boots the signed head", waitFor("boot", function()
+		return SMOKE.kernel ~= nil and running() == "aaaaaaa-111111"
+	end))
+	local box = services.ServerStorage:FindFirstChild("TypeTorchRehearsal")
+	check("rehearsal-branch: the box says it takes branch tickets, protocol still 2", box ~= nil and box:GetAttribute("BranchTickets") == true and box:GetAttribute("Protocol") == 2)
+	if not box then
+		finish()
+	end
+	local nextId = 0
+	local function ask(action: string, args: any?)
+		nextId += 1
+		local id = nextId
+		box:SetAttribute("Request", serde.encode("json", { id = id, action = action, args = args or {} }))
+		local reply = nil
+		waitFor(`reply {id}`, function()
+			local raw = box:GetAttribute("Reply")
+			local decoded = if typeof(raw) == "string" then serde.decode("json", raw) else nil
+			if decoded and decoded.id == id then
+				reply = decoded
+				return true
+			end
+			return false
+		end, 10)
+		return reply or { ok = false, error = "no reply" }
+	end
+	local root = services.ReplicatedStorage.TypeTorch
+	local name = if MODES38.rehearsalBranchProd then "REH4" else "REH3"
+	local function ticket()
+		return {
+			j = "smoke-job-0001", f = 1001, t = 1003, x = 1766600000,
+			n = if MODES38.rehearsalBranchProd then "smoke-nonce-0004" else "smoke-nonce-0003",
+			b = if MODES38.rehearsalBranchProd then "prod" else "dev",
+			sig = SIGS[name].sig, sigF = SIGS[name].sigF,
+		}
+	end
+	local dropped = ticket()
+	dropped.b = nil
+	check("rehearsal-branch: a branch ticket with b dropped is refused (no downgrade to a plain ticket)", not ask("begin", { ticket = dropped }).ok)
+	local otherBranch = ticket()
+	otherBranch.b = "eu"
+	check("rehearsal-branch: a branch ticket naming another branch is refused", not ask("begin", { ticket = otherBranch }).ok)
+	local added = { j = "smoke-job-0001", f = 1001, t = 1002, x = 1766600000, n = "smoke-nonce-0001", b = "dev", sig = SIGS.REH1.sig, sigF = SIGS.REH1.sigF }
+	check("rehearsal-branch: a plain ticket with b added is refused", not ask("begin", { ticket = added }).ok)
+	local badB = ticket()
+	badB.b = "dev\nx"
+	check("rehearsal-branch: a b with a control character is refused", not ask("begin", { ticket = badB }).ok)
+	check("rehearsal-branch: still not active", ask("status").active == false and SMOKE.workspace.attributes.TypeTorchTest == nil)
+	local homeSeq = status().appliedSeq
+	local began = ask("begin", { ticket = ticket() })
+	local status0 = ask("status")
+	check(`rehearsal-branch: the signed branch ticket begins{if began.ok then "" else ": " .. tostring(began.error)}`, began.ok and status0.active == true and status0.ticketBranch == ticket().b and status0.branchTickets == true)
+	check("rehearsal-branch: a replayed ticket (same nonce) is refused", not ask("begin", { ticket = ticket() }).ok)
+	local twinBegun = ask("twinBegin", { ticket = { o = "restore" } })
+	check(
+		"rehearsal-branch: no twin restore on a server holding a branch ticket",
+		not twinBegun.ok and string.find(tostring(twinBegun.error), "rehearsal began", 1, true) ~= nil and SMOKE.workspace.attributes.TypeTorchTwin == nil
+	)
+	check("rehearsal-branch: a swap to a build the ticket doesn't name is refused", not ask("swap", { assetId = 1002 }).ok and running() == "aaaaaaa-111111")
+	local swapped = ask("swap", { assetId = "1003", artifactId = "ccccccc-333333", seq = 5 })
+	if MODES38.rehearsalBranchProd then
+		check(
+			`rehearsal-branch-prod: a prod-channel branch still takes only prod-channel payloads ({tostring(swapped.error)})`,
+			not swapped.ok and string.find(tostring(swapped.error), "dev-channel; this server only takes prod", 1, true) ~= nil and running() == "aaaaaaa-111111"
+		)
+		check("rehearsal-branch-prod: the server keeps its branch, rules and seq", ask("status").branch == "prod" and root:GetAttribute("Branch") == "prod" and root:GetAttribute("Channel") == "prod" and status().appliedSeq == homeSeq)
+		finish()
+	end
+	check(`rehearsal-branch: the swap runs the dev build under dev{if swapped.ok then "" else ": " .. tostring(swapped.error)}`, swapped.ok and running() == "ccccccc-333333")
+	check(
+		"rehearsal-branch: the server now reads as dev (branch, branch channel, dev rules)",
+		ask("status").branch == "dev" and root:GetAttribute("Branch") == "dev" and root:GetAttribute("BranchChannel") == "dev" and root:GetAttribute("Channel") == "dev"
+	)
+	check("rehearsal-branch: nothing stored (no private record, the stored prod head untouched)", dataStore.data["private/ps-rehearse"] == nil and dataStore.data.heads.prod.assetId == 1001)
+	check("rehearsal-branch: under dev the server orders dev's deploys by the head's seq", status().appliedSeq == 5)
+	-- A dev's /tt branch on this server would store its branch in the private record: refused while a branch ticket ran.
+	local owner = newInstance("Player", "Owner")
+	owner.UserId = 1 -- the creator
+	owner.Parent = GAME_ROOT
+	table.insert(fakePlayers, owner)
+	services.ReplicatedStorage.TypeTorch.Net.OnServerEvent:Fire(owner, "*", "__tt/switch", { id = 77, branch = "prod" })
+	local answer = nil
+	waitFor("the owner's switch answer", function()
+		for _, call in firedToClient do
+			if call[1] == owner and call[3] == "__tt/switch" and type(call[4]) == "table" and call[4].id == 77 then
+				answer = call[4]
+				return true
+			end
+		end
+		return false
+	end)
+	check(`rehearsal-branch: the owner's switch is refused ({answer and tostring(answer.error)})`, answer ~= nil and answer.ok == false and string.find(tostring(answer.error), "stores no private record", 1, true) ~= nil)
+	check(
+		"rehearsal-branch: no private record is written after a branch ticket (the owner's switch changed nothing)",
+		dataStore.data["private/ps-rehearse"] == nil and status().branch == "dev" and running() == "ccccccc-333333"
+	)
+	local back = ask("swap", { assetId = 1001, artifactId = "aaaaaaa-111111", seq = 0 })
+	check(`rehearsal-branch: a swap back to the live build runs under the server's own branch{if back.ok then "" else ": " .. tostring(back.error)}`, back.ok and running() == "aaaaaaa-111111" and ask("status").branch == "prod" and root:GetAttribute("Channel") == "prod")
+	check(`rehearsal-branch: back home the server's own seq returns (an unsigned seq can't reset it: {tostring(status().appliedSeq)} vs {tostring(homeSeq)})`, status().appliedSeq == homeSeq and homeSeq > 0)
+	SMOKE.timeShift = 400 -- past the ticket's expiry
+	local late = ask("swap", { assetId = "1003" })
+	check("rehearsal-branch: after the ticket expires the branch swap is refused", not late.ok and string.find(tostring(late.error), "expired", 1, true) ~= nil and running() == "aaaaaaa-111111")
+	finish()
+end
+
 if KERNEL_CRASH_MODE then
 	local held = joinPlayer(71, "Held")
 	check("kernel-crash: the kernel errored after the hold: players are held (no character, Hold start)", waitFor("crash", function()
@@ -5759,6 +5872,15 @@ do
 		end
 		local begun = askPublic("begin", { ticket = { j = "x" } })
 		check("0.5.13: no rehearsal on a public server", not begun.ok and string.find(tostring(begun.error), "public", 1, true) ~= nil)
+		-- 0.5.15: a validly signed branch ticket (REH3, b = "dev") is refused the same way, and no swap follows.
+		local branchBegun = askPublic("begin", {
+			ticket = { j = "smoke-job-0001", f = 1001, t = 1003, x = 1766600000, n = "smoke-nonce-0003", b = "dev", sig = SIGS.REH3.sig, sigF = SIGS.REH3.sigF },
+		})
+		local branchSwap = askPublic("swap", { assetId = "1003", artifactId = "ccccccc-333333", seq = 5 })
+		check(
+			"0.5.15: a signed branch ticket is refused on a public server, and no swap runs",
+			not branchBegun.ok and string.find(tostring(branchBegun.error), "public", 1, true) ~= nil and not branchSwap.ok and askPublic("status").branch == "prod"
+		)
 		local twinBegun = askPublic("twinBegin", { ticket = { o = "restore" } })
 		check("0.5.13: no twin restore on a public server", not twinBegun.ok and string.find(tostring(twinBegun.error), "public", 1, true) ~= nil)
 		local captured = askPublic("twinCapture", { ticket = { o = "capture", j = "another-job" } })
