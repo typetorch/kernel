@@ -4374,8 +4374,12 @@ do
 		-- fleet key. Snapshots never carry them.
 		local function twinSecrets(): { string }
 			local list = {}
-			pcall(RemoteDebug.collectSecrets, Registry.settings.copy(), list)
-			pcall(RemoteDebug.collectSecrets, Api.persistPeek("remoteClaude"), list, 5, true)
+			pcall(function()
+				RemoteDebug.collectSecrets(Registry.settings.copy(), list)
+			end)
+			pcall(function()
+				RemoteDebug.collectSecrets(Api.persistPeek("remoteClaude"), list, 5, true)
+			end)
 			local ok, target = pcall(function()
 				return if Fleet.target then Fleet.target() else nil
 			end)
@@ -4628,18 +4632,29 @@ do
 					local secrets = twinSecrets()
 					if ok and typeof(answer) == "table" then
 						-- Game-made text: names and errors are clipped and redacted (the reply is capped at 50,000 characters).
-						local hooks, count = {}, 0
-						for name, entry in answer do
-							count += 1
-							if count > 50 then
-								break
+						-- Failed hooks first, so the cap never hides a failure; `hooksCut` says how many were left out.
+						local hooks, count, failed, total = {}, 0, 0, 0
+						for pass = 1, 2 do
+							for name, entry in answer do
+								local good = typeof(entry) == "table" and entry.ok == true
+								if good == (pass == 2) then
+									total += 1
+									if not good then
+										failed += 1
+									end
+									if count < 50 then
+										count += 1
+										hooks[Twin.redactText(name, secrets, 80)] = {
+											ok = good,
+											error = if typeof(entry) == "table" and entry.error ~= nil then Twin.redactText(entry.error, secrets, 200) else nil,
+										}
+									end
+								end
 							end
-							hooks[Twin.redactText(name, secrets, 80)] = {
-								ok = typeof(entry) == "table" and entry.ok == true,
-								error = if typeof(entry) == "table" and entry.error ~= nil then Twin.redactText(entry.error, secrets, 200) else nil,
-							}
 						end
 						result.hooks = hooks
+						result.hooksFailed = failed
+						result.hooksCut = total - count
 					else
 						result.ok = false
 						result.error = `the game's restore hooks failed: {if ok then "no answer" else Twin.redactText(answer, secrets, 300)}`
@@ -4798,14 +4813,22 @@ do
 		-- One table (the kernel chunk is near Luau's 200-local limit).
 		local boxState: any = { limit = 2 * 1024 * 1024 + 8192, handlingLimit = 180, handlingSince = nil, requests = 0 }
 		-- handlingLimit: seconds a request (a hook that never returns) can hold the box
-		-- Clears Request and Reply `seconds` from now unless another request came meanwhile (a counter, so the closure
-		-- holds no copy of a 2 MiB chunk).
-		function boxState.clearAfter(seconds: number)
-			local mine = boxState.requests
+		-- Clears Request `seconds` from now unless another request came meanwhile, and (withReply) Reply unless another
+		-- reply was set meanwhile. Counters, so the closure holds no copy of a 2 MiB chunk, and a refused request's
+		-- clear never removes a reply a slow request sets later.
+		boxState.replies = 0
+		function boxState.setReply(text: string)
+			boxState.replies += 1
+			pcall(box.SetAttribute, box, "Reply", text)
+		end
+		function boxState.clearAfter(seconds: number, withReply: boolean)
+			local request, reply = boxState.requests, boxState.replies
 			task.delay(seconds, function()
-				if boxState.requests == mine then
-					box:SetAttribute("Reply", nil)
+				if boxState.requests == request then
 					box:SetAttribute("Request", nil)
+				end
+				if withReply and boxState.replies == reply then
+					box:SetAttribute("Reply", nil)
 				end
 			end)
 		end
@@ -4816,16 +4839,17 @@ do
 			end
 			boxState.requests += 1
 			if #raw > boxState.limit then
-				boxState.clearAfter(30)
+				boxState.clearAfter(30, false)
 				return
 			end
 			local decoded, request = pcall(HttpService.JSONDecode, HttpService, raw)
 			if not decoded or typeof(request) ~= "table" or (typeof(request.id) ~= "string" and typeof(request.id) ~= "number") then
+				boxState.clearAfter(30, false)
 				return
 			end
 			if boxState.handlingSince and os.clock() - boxState.handlingSince < boxState.handlingLimit then
-				box:SetAttribute("Reply", HttpService:JSONEncode({ id = request.id, ok = false, error = "busy with another request" }))
-				boxState.clearAfter(30) -- a refused twinPut's chunk doesn't stay in Request either
+				boxState.setReply(HttpService:JSONEncode({ id = request.id, ok = false, error = "busy with another request" }))
+				boxState.clearAfter(30, false) -- a refused twinPut's chunk doesn't stay in Request either
 				return
 			end
 			local mine = os.clock()
@@ -4841,10 +4865,10 @@ do
 				if not encoded or #text > (if request.action == "twinRead" then boxState.limit else 50000) then
 					text = HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable or too large" })
 				end
-				pcall(box.SetAttribute, box, "Reply", text)
+				boxState.setReply(text)
 				if typeof(request.action) == "string" and string.sub(request.action, 1, 4) == "twin" then
 					-- A twin chunk (player data) doesn't stay in the attributes: the task reads it at once.
-					boxState.clearAfter(30)
+					boxState.clearAfter(30, true)
 				end
 			end)
 		end)

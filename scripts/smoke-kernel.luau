@@ -5462,13 +5462,14 @@ if MODES38.twin then
 	check("twin: the build starts on the snapshot's persist store", typeof(seen.rounds) == "table" and seen.rounds.round == 7 and seen.rounds.wave == "boss")
 	check("twin: the source's other persist keys are gone", seen.chat == "fresh")
 	check("twin: the kernel's own key (remoteClaude) is never taken from a snapshot", typeof(seen.remoteClaude) == "table" and seen.remoteClaude.token == SMOKE.twinSecret)
-	check("twin: the restore hooks got the hook parts", typeof(SMOKE.twinRestored) == "table" and SMOKE.twinRestored.Mobs[1].hp == 1 and typeof(restored.hooks) == "table" and restored.hooks.Mobs.ok == true)
+	check("twin: the restore hooks got the hook parts", typeof(SMOKE.twinRestored) == "table" and SMOKE.twinRestored.Mobs[1].hp == 1 and typeof(restored.hooks) == "table" and (restored.hooks.Mobs == nil or restored.hooks.Mobs.ok == true))
 	local hookCount = 0
 	for _ in restored.hooks or {} do
 		hookCount += 1
 	end
 	local leak = restored.hooks and restored.hooks.Leak
-	check("twin: the restore reply's hook answers are redacted, clipped and capped", typeof(leak) == "table" and leak.ok == false and string.find(leak.error, "<redacted>", 1, true) ~= nil and string.find(leak.error, SMOKE.twinSecret, 1, true) == nil and #leak.error <= 203 and hookCount <= 50)
+	check("twin: the restore reply's hook answers are redacted, clipped and capped", typeof(leak) == "table" and leak.ok == false and string.find(leak.error, "<redacted>", 1, true) ~= nil and string.find(leak.error, SMOKE.twinSecret, 1, true) == nil and #leak.error <= 203 and hookCount == 50)
+	check("twin: the failed hook is always kept; the reply counts failed and cut answers", restored.hooksFailed == 1 and restored.hooksCut == 32)
 	task.wait(1)
 	check("twin: a health-window failure doesn't roll a twin back (the build keeps running, no failure mark)", running() == "bbbbbbb-222222" and #(ask("status").failed or {}) == 0)
 	check("twin: the source JobId is on workspace.TypeTorchTwinSource", SMOKE.workspace.attributes.TypeTorchTwinSource == "source-job-0042")
