@@ -87,6 +87,14 @@ under "Owners and owner switches" below.
 
 ## What it does, by version
 
+- Branch tickets for previews (0.5.15; rehearsal protocol still 2, the box's `BranchTickets` attribute and `status`
+  say so): a rehearsal ticket may also sign `b`, the branch the server takes the candidate under (`typetorch preview
+  <branch>`). It is signed under its own tag (`tt1rehearsal2`: j, f, t, x, n, b), so a `b` can't be added to or dropped
+  from a signed ticket, and every other binding stays (prod keys, this JobId, the two builds, at most 15 minutes, a
+  one-time nonce, non-public servers only). `swap` to `t` then runs the candidate under branch `b` (the server's
+  branch name, branch channel and rules become `b`'s; `b`'s own channel rule: a prod-channel branch still takes only
+  prod-channel payloads, a dev branch takes dev builds as a reserved dev server does). Nothing is stored (no private
+  record, no stored head). `swap` to `f` goes back under the server's own branch.
 - Twin (0.5.13, plans/41; `Twin.luau`, the box's attribute `Twin` = 1): `typetorch twin <jobId>` copies a live
   server's state into a fresh Team Test server on the same place version and build. Same box and attribute protocol as
   the swap rehearsal below, which since 0.5.13 exists on **every** server (a capture can target a public one), with its
@@ -535,7 +543,7 @@ under "Owners and owner switches" below.
     `--dev`, `--vip`, `--bootstrap`, `--bootstrap-only`, `--blind`, `--empty`, `--studio-local` (0.5.4: live reload
     too), `--health`, `--health-prod`, `--lkg-boot`, `--client`, `--fleet`, `--switch`, `--durable`, 0.3.6's `--hold`,
     `--hold-optout`, `--peers`, `--peers-untrusted`, `--backup`, `--recover`, `--teleport`, `--bounce`, `--mid-swap`,
-    `--client-fail`, `--kernel-crash`, `--heads-cap`, `--access`, 0.5.11's `--rehearsal` (the signed-ticket gate), 0.5.13's `--twin` (capture, chunked read, signed restore, hooks), 0.3.7's `--health-config` and `--health-missing`,
+    `--client-fail`, `--kernel-crash`, `--heads-cap`, `--access`, 0.5.11's `--rehearsal` (the signed-ticket gate), 0.5.13's `--twin` (capture, chunked read, signed restore, hooks), 0.5.15's `--rehearsal-branch` and `--rehearsal-branch-prod` (branch tickets), 0.3.7's `--health-config` and `--health-missing`,
     0.3.8's `--messaging`, `--messaging-studio`, `--messaging-missing`, `--client-boot`, `--client-own`, `--settings`,
     `--settings-missing` and `--detached`, 0.3.9's `--rollback-prev`, 0.4.0's `--errors` (settings.backend, heartbeats
     with `bu`, a server error and a client batch posted templated with the pid, the budget view), 0.4.2's `--perf`
