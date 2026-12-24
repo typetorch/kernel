@@ -4216,7 +4216,8 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 				return player:GetJoinData().TeleportData
 			end)
 			local moved = joinOk and typeof(joinData) == "table" and typeof(joinData.TypeTorch) == "table" and joinData.TypeTorch or nil
-			local arrived = if moved then `, arrived by {moved.why or "move"} (bounce {moved.bounce or "?"})` else ""
+			-- (TeleportData is client-settable: the text is cut and the bounce shown only as a number.)
+			local arrived = if moved then `, arrived by {string.sub(tostring(moved.why or "move"), 1, 24)} (bounce {if typeof(moved.bounce) == "number" then moved.bounce else "?"})` else ""
 			local soft = s.softShutdown
 			local softText = if soft and soft.drain then `, soft shutdown {soft.drain.st}` elseif soft and soft.arrivals then `, soft shutdown arrivals {soft.arrivals.claimed or 0} claimed / {soft.arrivals.restored or 0} restored` else ""
 			notice(player, `{s.serverType} server, branch {s.branch} ({s.channel or "?"}{rules}), {if s.generation then s.generation.name else "no generation"}{pinned}, up {s.uptime}s, kernel {s.kernelVersion}{if s.kernelBuild then `@{s.kernelBuild}` else ""}{signing}, place v{game.PlaceVersion}, job {string.sub(game.JobId, 1, 8)}{arrived}{softText}`)
