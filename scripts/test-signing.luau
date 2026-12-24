@@ -441,5 +441,53 @@ return function(check: (string, boolean) -> (), helpers)
 	pinAsTicket.sig = VECTORS.pinRandom.sig
 	check("rehearsal: another message's signature refused", not (Signing.verifyRehearsal(pinAsTicket)))
 
+	-- 0.5.13 twin tickets (CLI signTwinDual with the test vector keys).
+	local capture = {
+		o = "capture",
+		j = "5f0c1a2b-0000-4000-8000-000000000001",
+		a = 0,
+		h = "",
+		l = 0,
+		x = 1766600000,
+		n = "c0ffee0011223344",
+		sig = "WIJYtCoCI5INyOrWB/ge9GGeOHy6Ch1HqdEVlu1A6q4XEbHMS2c5G0oxNkTr8laX+ujJq70WuqN5APwm7x0jAQ==",
+		sigF = "enR/ulffQee4j7CgQqsB6RpdD+sjCiPCTGyBWHK7Zccy3H2/t3yggnHEtMxnDVuLYG0ruaSLBdVdfyByFC64AA==",
+	}
+	local restore = {
+		o = "restore",
+		j = "5f0c1a2b-0000-4000-8000-000000000002",
+		a = 134192491895548,
+		h = string.rep("ab", 32),
+		l = 4096,
+		x = 1766600000,
+		n = "feedface55667788",
+		sig = "PDhnNXUcgHCZjl5DF2w1cvxkM367PP2nMdk4ZfjKUzYDzMpmjiHoXm8UCKRRPiauGJc7Xe5dC1ZnHMQIfmvfDQ==",
+		sigF = "7W1fouQMz+/zfRg1xx1OcxZGog91JwbUqFURAtyL9K1W8EbVkJffngZy9Bqr2NW+rdfdiP2TeAzWSJxylJaoDg==",
+	}
+	check("twin capture canonical", Signing.twinCanonical(capture) == "tt1twin\ncapture\n5f0c1a2b-0000-4000-8000-000000000001\n0\n\n0\n1766600000\nc0ffee0011223344")
+	check("twin: a capture naming a build refused", Signing.twinCanonical({ o = "capture", j = "a", a = 5, h = "", l = 0, x = 1, n = "abcdefgh" }) == nil)
+	check("twin: a restore without a hash refused", Signing.twinCanonical({ o = "restore", j = "a", a = 5, h = "", l = 10, x = 1, n = "abcdefgh" }) == nil)
+	check("twin: a restore with an uppercase hash refused", Signing.twinCanonical({ o = "restore", j = "a", a = 5, h = string.rep("AB", 32), l = 10, x = 1, n = "abcdefgh" }) == nil)
+	check("twin: an unknown order refused", Signing.twinCanonical({ o = "exec", j = "a", a = 0, h = "", l = 0, x = 1, n = "abcdefgh" }) == nil)
+	check("twin: a missing nonce refused", Signing.twinCanonical({ o = "capture", j = "a", a = 0, h = "", l = 0, x = 1 }) == nil)
+	Signing._reset()
+	Signing.init(folder({ KeyAssetId = 99, FallbackPublicKey = FALLBACK }))
+	local captureFallback = table.clone(capture)
+	captureFallback.sig = nil
+	check("twin: sigF before the key asset loads", (Signing.verifyTwin(captureFallback)))
+	clock += 1000
+	nextRead = { publicKeys = MAIN, revokedKeys = "", version = 1 }
+	Signing.refresh("boot")
+	check("twin capture: sig after load", (Signing.verifyTwin(capture)))
+	check("twin restore: sig after load", (Signing.verifyTwin(restore)))
+	for _, field in { "o", "j", "a", "h", "l", "x", "n" } do
+		local changed = table.clone(restore)
+		changed[field] = if typeof(restore[field]) == "number" then restore[field] + 1 elseif field == "o" then "capture" elseif field == "h" then string.rep("cd", 32) else restore[field] .. "0"
+		check(`twin restore: another {field} refused`, not (Signing.verifyTwin(changed)))
+	end
+	local rehearsalAsTwin = table.clone(capture)
+	rehearsalAsTwin.sig = ticket.sig
+	check("twin: a rehearsal signature is no twin signature", not (Signing.verifyTwin(rehearsalAsTwin)))
+
 	Signing._reset()
 end

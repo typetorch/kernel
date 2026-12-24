@@ -39,6 +39,16 @@ function Api.persistPoke(key: string, value: any)
 	persistStore[key] = value
 end
 
+-- 0.5.13 (twin): the persist store's keys (sorted), for the kernel's twin capture and restore only.
+function Api.persistKeys(): { string }
+	local keys = {}
+	for key in persistStore do
+		table.insert(keys, key)
+	end
+	table.sort(keys)
+	return keys
+end
+
 -- 0.3.8: runs fn() on a KERNEL thread (services.onKernel), so stopping or hard-stopping `generation` never kills it:
 -- the fix for a library call (a ProfileStore load, save or release) that a swap's hard stop would cut off halfway.
 -- The job keeps the old generation's closures alive until it ends. done(ok, result) runs on the kernel thread, only
@@ -391,6 +401,13 @@ function Api.forEntry(entry: Script)
 	-- of secrets and posted to the backend. One handler per generation; `onRemoteDebug` doubles as the feature test.
 	function api:onRemoteDebug(fn)
 		generation.remoteDebugHandler = if typeof(fn) == "function" then fn else nil
+	end
+
+	-- Kernel 0.5.13 (additive; plans/41): TWIN. One handler per generation (the framework's TypeTorch.twin registry):
+	-- handler("snapshot") -> { [name] = plain value } on a server being captured; handler("restore", { [name] = value })
+	-- -> { [name] = { ok, error? } } on a twin after its swap. Called on a kernel thread, only for a signed twin ticket.
+	function api:onTwin(fn)
+		generation.twinHandler = if typeof(fn) == "function" then fn else nil
 	end
 
 	-- Kernel 0.5.7 (additive; plans/34): LIVE DEBUG (LiveDebug.luau). Left out when the place doesn't map LiveDebug.luau;

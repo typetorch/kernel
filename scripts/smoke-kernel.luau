@@ -844,6 +844,10 @@ local services = {
 		JSONDecode = function(_, text)
 			return serde.decode("json", text)
 		end,
+		GenerateGUID = function()
+			SMOKE.guids = (SMOKE.guids or 0) + 1
+			return string.format("5m0ke000-0000-4000-8000-%012d", SMOKE.guids)
+		end,
 		RequestAsync = function(_, request)
 			local scripted = table.remove(httpScript, 1)
 			-- 0.5.0: GET requests (remote debug's poll) have no body; httpScript.respond (`--remote-debug`) answers bodies.
@@ -1023,6 +1027,89 @@ local services = {
 	},
 }
 
+-- 0.5.13 (`--twin`): SerializationService and EncodingService stand-ins. SerializeValue keeps a copy and hands back a
+-- "VAL:<id>" buffer; "compression" prefixes "Z:", so a container is byte-for-byte predictable; base64 and sha256 are real.
+SMOKE.serialized = {}
+SMOKE.serialCount = 0
+do
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function smokeB64(data: string): string
+	local out = {}
+	for i = 1, #data, 3 do
+		local a, b, c = string.byte(data, i, i + 2)
+		local n = a * 65536 + (b or 0) * 256 + (c or 0)
+		local chars = {}
+		for k = 3, 0, -1 do
+			local index = bit32.band(bit32.rshift(n, k * 6), 63)
+			table.insert(chars, string.sub(B64, index + 1, index + 1))
+		end
+		if not b then
+			chars[3], chars[4] = "=", "="
+		elseif not c then
+			chars[4] = "="
+		end
+		table.insert(out, table.concat(chars))
+	end
+	return table.concat(out)
+end
+local function smokeUnb64(text: string): string
+	assert(#text % 4 == 0 and not string.find(text, "[^%w%+/=]"), "not base64")
+	local out = {}
+	for i = 1, #text, 4 do
+		local n, pad = 0, 0
+		for k = 0, 3 do
+			local char = string.sub(text, i + k, i + k)
+			if char == "=" then
+				pad += 1
+			end
+			n = n * 64 + (if char == "=" then 0 else (string.find(B64, char, 1, true) :: number) - 1)
+		end
+		local bytes = string.char(bit32.rshift(n, 16), bit32.band(bit32.rshift(n, 8), 255), bit32.band(n, 255))
+		table.insert(out, string.sub(bytes, 1, 3 - pad))
+	end
+	return table.concat(out)
+end
+SMOKE.b64, SMOKE.unb64 = smokeB64, smokeUnb64
+end
+services.SerializationService = {
+	SerializeValue = function(_, value)
+		SMOKE.serialCount += 1
+		local id = `c{SMOKE.serialCount}`
+		SMOKE.serialized[id] = deepCopy(value)
+		return buffer.fromstring(`VAL:{id}`)
+	end,
+	DeserializeValue = function(_, data)
+		local id = string.match(buffer.tostring(data), "^VAL:(.+)$")
+		local value = id and SMOKE.serialized[id]
+		if value == nil then
+			error("smoke: unknown serialized value")
+		end
+		return deepCopy(value)
+	end,
+}
+services.EncodingService = {
+	CompressBuffer = function(_, data)
+		return buffer.fromstring("Z:" .. buffer.tostring(data))
+	end,
+	DecompressBuffer = function(_, data)
+		local text = buffer.tostring(data)
+		assert(string.sub(text, 1, 2) == "Z:", "smoke: not compressed")
+		return buffer.fromstring(string.sub(text, 3))
+	end,
+	Base64Encode = function(_, data)
+		return buffer.fromstring(SMOKE.b64(buffer.tostring(data)))
+	end,
+	Base64Decode = function(_, data)
+		return buffer.fromstring(SMOKE.unb64(buffer.tostring(data)))
+	end,
+	ComputeBufferHash = function(_, data)
+		local hex = serde.hash("sha256", buffer.tostring(data))
+		return buffer.fromstring((string.gsub(hex, "%x%x", function(pair)
+			return string.char(tonumber(pair, 16) :: number)
+		end)))
+	end,
+}
+
 GAME_ROOT = newInstance("DataModel", "game")
 fireScriptError = function(message, trace, owner)
 	services.ScriptContext.Error:Fire(message, trace, owner)
@@ -1055,7 +1142,7 @@ end
 
 local kernelFolder = newInstance("Folder", "TypeTorchKernel")
 kernelFolder.Parent = services.ServerScriptService
-for name, file in { Kernel = "Kernel.server.luau", Api = "Api.luau", Access = "Access.luau", Logs = "Logs.luau", Registry = "Registry.luau", Fleet = "Fleet.luau", Fallback = "Fallback.luau", Health = "Health.luau", Messaging = "Messaging.luau", Budget = "Budget.luau", Errors = "Errors.luau", RemoteDebug = "RemoteDebug.luau", LiveDebug = "LiveDebug.luau", Bundle = "Bundle.luau", Settings = "Settings.luau", Transport = "Transport.luau", Signing = "Signing.luau" } do
+for name, file in { Kernel = "Kernel.server.luau", Api = "Api.luau", Access = "Access.luau", Logs = "Logs.luau", Registry = "Registry.luau", Fleet = "Fleet.luau", Fallback = "Fallback.luau", Health = "Health.luau", Messaging = "Messaging.luau", Budget = "Budget.luau", Errors = "Errors.luau", RemoteDebug = "RemoteDebug.luau", LiveDebug = "LiveDebug.luau", Bundle = "Bundle.luau", Twin = "Twin.luau", Settings = "Settings.luau", Transport = "Transport.luau", Signing = "Signing.luau" } do
 	sourceInstance(if name == "Kernel" then "Script" else "ModuleScript", name, `src/server/{file}`).Parent = kernelFolder
 end
 local entryTemplate = sourceInstance("Script", "Entry", "src/server/Entry.server.luau")
@@ -1536,6 +1623,59 @@ if MODES38.rehearsal then
 			return if t then os.time(t) else 1766600000 - 300 + (SMOKE.timeShift or 0)
 		end,
 	}, { __index = os })
+end
+-- `--twin` (0.5.13): a reserved prod server is first the "live" source (a signed capture of its persist store and
+-- the game's twin hooks, read back in chunks), then a twin: a signed restore ticket (TWR1, build 1002) uploads the
+-- fixed container from smoke-signatures.json (TWIN), restores the persist store and swaps to the snapshot's build,
+-- whose restore hooks get the hook parts. The clock is fixed as in `--rehearsal`.
+MODES38.twin = table.find(process.args, "--twin") ~= nil
+if MODES38.twin then
+	GAME_ROOT_PROPS.PrivateServerId = "ps-twin"
+	GAME_ROOT_PROPS.PrivateServerOwnerId = 0
+	SMOKE.os = setmetatable({
+		time = function(t)
+			return if t then os.time(t) else 1766600000 - 300
+		end,
+	}, { __index = os })
+	SMOKE.twinSecret = "rc-secret-token-0123456789"
+	SMOKE.behave["aaaaaaa-111111"] = function(kernel)
+		kernel:persist("rounds", function()
+			return { round = 3, wave = "w3" }
+		end)
+		kernel:persist("chat", function()
+			return { last = `token {SMOKE.twinSecret} leaked`, count = 2 }
+		end)
+		kernel:persist("remoteClaude", function()
+			return { token = SMOKE.twinSecret }
+		end)
+		kernel:onTwin(function(op)
+			if op == "snapshot" then
+				return { values = { Mobs = { { kind = "zombie", hp = 40 }, { kind = "brute", hp = 90 } }, Clock = { at = 12.5, fn = print } }, errors = { Broken = "boom" } }
+			end
+			return {}
+		end)
+	end
+	-- The snapshot's build: on start it sees the restored persist store; its restore hook gets the hook parts.
+	SMOKE.behave["bbbbbbb-222222"] = function(kernel)
+		SMOKE.twinSeen = {
+			rounds = kernel:persist("rounds", function()
+				return "fresh"
+			end),
+			chat = kernel:persist("chat", function()
+				return "fresh"
+			end),
+			remoteClaude = kernel:persist("remoteClaude", function()
+				return "fresh"
+			end),
+		}
+		kernel:onTwin(function(op, values)
+			if op == "restore" then
+				SMOKE.twinRestored = values
+				return { Mobs = { ok = true } }
+			end
+			return { values = {} }
+		end)
+	end
 end
 if MODES38.rollbackPrev then
 	-- The branch head is B (M2, #11, signed), in both copies; no `prev` yet (as kernels before 0.3.9 wrote it).
@@ -2169,7 +2309,7 @@ local function finish()
 			end
 		end
 	end
-	local mode = if MODES38.blindNoFallback then "--blind-nofallback" elseif MODES38.blindPeer then "--blind-peer" elseif MODES38.blindBackup then "--blind-backup" elseif MODES38.blindBackupFail then "--blind-backup-fail" elseif MODES38.privateMac then "--private-mac" elseif MODES38.privateNomac then "--private-nomac" elseif MODES38.privateBadmac then "--private-badmac" elseif MODES38.privateNokey then "--private-nokey" elseif MODES38.bundleClean then "--bundle-clean" elseif MODES38.bundle then "--bundle" elseif MODES38.remoteDebug then "--remote-debug" elseif MODES38.errors then "--errors" elseif MODES38.perf then "--perf" elseif MODES38.adopt then "--adopt" elseif MODES38.rollbackPrev then "--rollback-prev" elseif MODES38.detached then "--detached" elseif MODES38.settings then "--settings" elseif MODES38.settingsMissing then "--settings-missing" elseif MODES38.messaging then "--messaging" elseif MODES38.messagingStudio then "--messaging-studio" elseif MODES38.messagingMissing then "--messaging-missing" elseif MODES38.clientBoot then "--client-boot" elseif MODES38.clientOwn then "--client-own" elseif FALLBACK_MODE then "--fallback" elseif DEV_MODE then "--dev" elseif VIP_MODE then "--vip" elseif BOOTSTRAP_ONLY_MODE then "--bootstrap-only" elseif BOOTSTRAP_MODE then "--bootstrap" elseif BLIND_MODE then "--blind" elseif EMPTY_MODE then "--empty" elseif STUDIO_MODE then "--studio-local" elseif HEALTH_MODE then "--health" elseif HEALTH_PROD_MODE then "--health-prod" elseif LKG_BOOT_MODE then "--lkg-boot" elseif CLIENT_MODE then "--client" elseif FLEET_MODE then "--fleet" elseif SWITCH_MODE then "--switch" elseif DURABLE_MODE then "--durable" elseif HOLD_MODE then "--hold" elseif HOLD_OPTOUT_MODE then "--hold-optout" elseif PEERS_MODE then "--peers" elseif PEERS_UNTRUSTED_MODE then "--peers-untrusted" elseif BACKUP_MODE then "--backup" elseif RECOVER_MODE then "--recover" elseif TELEPORT_MODE then "--teleport" elseif BOUNCE_MODE then "--bounce" elseif MIDSWAP_MODE then "--mid-swap" elseif CLIENT_FAIL_MODE then "--client-fail" elseif KERNEL_CRASH_MODE then "--kernel-crash" elseif HEADS_CAP_MODE then "--heads-cap" elseif ACCESS_MODE then "--access" elseif MODES38.rehearsal then "--rehearsal" elseif HEALTH_CONFIG_MODE then "--health-config" elseif HEALTH_MISSING_MODE then "--health-missing" elseif BOOT_SCENARIO then `--boot-scenario {BOOT_SCENARIO}` else "public server"
+	local mode = if MODES38.blindNoFallback then "--blind-nofallback" elseif MODES38.blindPeer then "--blind-peer" elseif MODES38.blindBackup then "--blind-backup" elseif MODES38.blindBackupFail then "--blind-backup-fail" elseif MODES38.privateMac then "--private-mac" elseif MODES38.privateNomac then "--private-nomac" elseif MODES38.privateBadmac then "--private-badmac" elseif MODES38.privateNokey then "--private-nokey" elseif MODES38.bundleClean then "--bundle-clean" elseif MODES38.bundle then "--bundle" elseif MODES38.remoteDebug then "--remote-debug" elseif MODES38.errors then "--errors" elseif MODES38.perf then "--perf" elseif MODES38.adopt then "--adopt" elseif MODES38.rollbackPrev then "--rollback-prev" elseif MODES38.detached then "--detached" elseif MODES38.settings then "--settings" elseif MODES38.settingsMissing then "--settings-missing" elseif MODES38.messaging then "--messaging" elseif MODES38.messagingStudio then "--messaging-studio" elseif MODES38.messagingMissing then "--messaging-missing" elseif MODES38.clientBoot then "--client-boot" elseif MODES38.clientOwn then "--client-own" elseif FALLBACK_MODE then "--fallback" elseif DEV_MODE then "--dev" elseif VIP_MODE then "--vip" elseif BOOTSTRAP_ONLY_MODE then "--bootstrap-only" elseif BOOTSTRAP_MODE then "--bootstrap" elseif BLIND_MODE then "--blind" elseif EMPTY_MODE then "--empty" elseif STUDIO_MODE then "--studio-local" elseif HEALTH_MODE then "--health" elseif HEALTH_PROD_MODE then "--health-prod" elseif LKG_BOOT_MODE then "--lkg-boot" elseif CLIENT_MODE then "--client" elseif FLEET_MODE then "--fleet" elseif SWITCH_MODE then "--switch" elseif DURABLE_MODE then "--durable" elseif HOLD_MODE then "--hold" elseif HOLD_OPTOUT_MODE then "--hold-optout" elseif PEERS_MODE then "--peers" elseif PEERS_UNTRUSTED_MODE then "--peers-untrusted" elseif BACKUP_MODE then "--backup" elseif RECOVER_MODE then "--recover" elseif TELEPORT_MODE then "--teleport" elseif BOUNCE_MODE then "--bounce" elseif MIDSWAP_MODE then "--mid-swap" elseif CLIENT_FAIL_MODE then "--client-fail" elseif KERNEL_CRASH_MODE then "--kernel-crash" elseif HEADS_CAP_MODE then "--heads-cap" elseif ACCESS_MODE then "--access" elseif MODES38.rehearsal then "--rehearsal" elseif MODES38.twin then "--twin" elseif HEALTH_CONFIG_MODE then "--health-config" elseif HEALTH_MISSING_MODE then "--health-missing" elseif BOOT_SCENARIO then `--boot-scenario {BOOT_SCENARIO}` else "public server"
 	print(`{passes} passed, {failures} failed ({mode})`)
 	process.exit(if failures == 0 then 0 else 1)
 end
@@ -5189,6 +5329,127 @@ if MODES38.rehearsal then
 	finish()
 end
 
+if MODES38.twin then
+	check("twin: a reserved prod server boots the signed head", waitFor("boot", function()
+		return SMOKE.kernel ~= nil and running() == "aaaaaaa-111111"
+	end))
+	local box = services.ServerStorage:FindFirstChild("TypeTorchRehearsal")
+	check("twin: the box says it speaks twin (Twin = 1)", box ~= nil and box:GetAttribute("Twin") == 1)
+	if not box then
+		finish()
+	end
+	local nextId = 0
+	local function ask(action: string, args: any?)
+		nextId += 1
+		local id = nextId
+		box:SetAttribute("Request", serde.encode("json", { id = id, action = action, args = args or {} }))
+		local reply = nil
+		waitFor(`reply {id}`, function()
+			local raw = box:GetAttribute("Reply")
+			local decoded = if typeof(raw) == "string" then serde.decode("json", raw) else nil
+			if decoded and decoded.id == id then
+				reply = decoded
+				return true
+			end
+			return false
+		end, 10)
+		return reply or { ok = false, error = "no reply" }
+	end
+	local function capture(name: string, n: string)
+		return { o = "capture", j = "smoke-job-0001", a = 0, h = "", l = 0, x = 1766600000, n = n, sig = SIGS[name].sig, sigF = SIGS[name].sigF }
+	end
+	local fixture = SIGS.TWIN
+	local function restore(n: string?)
+		return { o = "restore", j = "smoke-job-0001", a = 1002, h = fixture.hash, l = fixture.length, x = 1766600000, n = n or "smoke-twin-nonce-02", sig = SIGS.TWR1.sig, sigF = SIGS.TWR1.sigF }
+	end
+	local first = ask("status")
+	check("twin: status says twin 1, not active", first.ok and first.twin == 1 and first.twinActive == false)
+	-- Capture (the source side).
+	local unsigned = capture("TWC1", "smoke-twin-nonce-01")
+	unsigned.sig, unsigned.sigF = nil, nil
+	check("twin: an unsigned capture is refused", not ask("twinCapture", { ticket = unsigned }).ok)
+	local asRestore = capture("TWC1", "smoke-twin-nonce-01")
+	asRestore.o = "restore"
+	check("twin: a capture signature doesn't pass as a restore order", not ask("twinCapture", { ticket = asRestore }).ok)
+	local otherJob = capture("TWC1", "smoke-twin-nonce-01")
+	otherJob.j = "smoke-job-9999"
+	check("twin: a capture for another JobId is refused", not ask("twinCapture", { ticket = otherJob }).ok)
+	local captured = ask("twinCapture", { ticket = capture("TWC1", "smoke-twin-nonce-01") })
+	check(`twin: the signed capture runs{if captured.ok then "" else ": " .. tostring(captured.error)}`, captured.ok and typeof(captured.capture) == "string" and (captured.length or 0) > 0 and #(captured.hash or "") == 64)
+	check("twin: the same capture ticket can't be used twice", not ask("twinCapture", { ticket = capture("TWC1", "smoke-twin-nonce-01") }).ok)
+	local again = ask("twinCapture", { ticket = capture("TWC2", "smoke-twin-nonce-03") })
+	check("twin: a second capture within 30 s is refused", not again.ok and string.find(tostring(again.error), "30 s", 1, true) ~= nil)
+	check("twin: a read with a wrong id is refused", not ask("twinRead", { capture = "nope", offset = 0 }).ok)
+	local pieces, offset, reads = {}, 0, 0
+	while captured.ok and reads < 10 do
+		reads += 1
+		local piece = ask("twinRead", { capture = captured.capture, offset = offset })
+		if not piece.ok then
+			break
+		end
+		table.insert(pieces, piece.data)
+		offset = piece.next
+		if piece.done then
+			break
+		end
+	end
+	local text = table.concat(pieces)
+	check("twin: the chunks rebuild the capture (length, sha256)", #text > 0 and #text == captured.length and serde.hash("sha256", SMOKE.unb64(text)) == captured.hash)
+	check("twin: a capture read in full is dropped", not ask("twinRead", { capture = captured.capture, offset = 0 }).ok)
+	local container = if #text > 0 then SMOKE.unb64(text) else "TTW1\0\0\0\0"
+	local headerLength = string.unpack("<I4", container, 5)
+	local header = if headerLength > 0 then serde.decode("json", string.sub(container, 9, 8 + headerLength)) else { meta = {}, parts = {}, notes = {} }
+	local names = {}
+	for _, part in header.parts do
+		names[part.name] = true
+	end
+	check("twin: the container is TTW1 with the meta (job, place version, build, kernel)", string.sub(container, 1, 4) == "TTW1" and header.meta.jobId == "smoke-job-0001" and header.meta.placeVersion == 7 and header.meta.assetId == "1001" and header.meta.artifactId == "aaaaaaa-111111" and header.meta.kernel == Constants.KERNEL_VERSION)
+	check("twin: the parts are the persist keys and the hooks; remoteClaude never", names["persist:rounds"] and names["persist:chat"] and names["hook:Mobs"] and names["hook:Clock"] and not names["persist:remoteClaude"])
+	local function noted(pattern: string): boolean
+		for _, note in header.notes do
+			if string.find(note, pattern, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+	local everything = serde.encode("json", SMOKE.serialized)
+	check("twin: no part holds the secret; the string that did is redacted", string.find(everything, SMOKE.twinSecret, 1, true) == nil and string.find(everything, "<redacted>", 1, true) ~= nil)
+	check("twin: a failed hook and a function are noted, not fatal", noted("hook:Broken") and noted("hook:Clock.fn"))
+	-- Restore (the twin side), on the same server.
+	SMOKE.serialized.r1 = { round = 7, wave = "boss" }
+	SMOKE.serialized.m1 = { { kind = "zombie", hp = 1 } }
+	SMOKE.serialized.x1 = { token = "a token from the snapshot" }
+	check("twin: no upload or restore before a restore ticket", not ask("twinPut", { offset = 0, data = "AAAA" }).ok and not ask("twinRestore").ok)
+	local tampered = restore()
+	tampered.a = 1004
+	check("twin: a restore ticket naming another build (signature no longer matches) is refused", not ask("twinBegin", { ticket = tampered }).ok)
+	check("twin: a capture ticket is no restore ticket", not ask("twinBegin", { ticket = capture("TWC2", "smoke-twin-nonce-03") }).ok)
+	check("twin: still not a twin", ask("status").twinActive == false and SMOKE.workspace.attributes.TypeTorchTwin == nil)
+	local began = ask("twinBegin", { ticket = restore() })
+	check(`twin: the signed restore ticket begins the twin{if began.ok then "" else ": " .. tostring(began.error)}`, began.ok and ask("status").twinActive == true)
+	check("twin: the server is flagged (TypeTorchTest, TypeTorchTwin)", SMOKE.workspace.attributes.TypeTorchTest == true and SMOKE.workspace.attributes.TypeTorchTwin == true)
+	check("twin: a second twinBegin is refused", not ask("twinBegin", { ticket = restore("smoke-twin-nonce-04") }).ok)
+	local rehearse = ask("begin", { ticket = { j = "smoke-job-0001", f = 1001, t = 1002, x = 1766600000, n = "smoke-nonce-0001", sig = SIGS.REH1.sig, sigF = SIGS.REH1.sigF } })
+	check("twin: a swap rehearsal can't begin on a twin", not rehearse.ok and string.find(tostring(rehearse.error), "twin", 1, true) ~= nil)
+	check("twin: the restore waits for the whole upload", not ask("twinRestore").ok and running() == "aaaaaaa-111111")
+	check("twin: an upload chunk at the wrong offset is refused", not ask("twinPut", { offset = 4, data = string.sub(fixture.container, 1, 4) }).ok)
+	local put1 = ask("twinPut", { offset = 0, data = string.sub(fixture.container, 1, 200) })
+	local put2 = ask("twinPut", { offset = 200, data = string.sub(fixture.container, 201) })
+	check("twin: the upload goes in order, chunk by chunk", put1.ok and put2.ok and put2.done == true)
+	check("twin: no byte past the ticket's length", not ask("twinPut", { offset = fixture.length, data = "AAAA" }).ok)
+	local restored = ask("twinRestore", { artifactId = "bbbbbbb-222222" })
+	check(`twin: the restore runs the real swap to the snapshot's build{if restored.ok then "" else ": " .. tostring(restored.error)}`, restored.ok and running() == "bbbbbbb-222222" and restored.persist == 1 and restored.parts == 3)
+	local seen = SMOKE.twinSeen or {}
+	check("twin: the build starts on the snapshot's persist store", typeof(seen.rounds) == "table" and seen.rounds.round == 7 and seen.rounds.wave == "boss")
+	check("twin: the source's other persist keys are gone", seen.chat == "fresh")
+	check("twin: the kernel's own key (remoteClaude) is never taken from a snapshot", typeof(seen.remoteClaude) == "table" and seen.remoteClaude.token == SMOKE.twinSecret)
+	check("twin: the restore hooks got the hook parts", typeof(SMOKE.twinRestored) == "table" and SMOKE.twinRestored.Mobs[1].hp == 1 and typeof(restored.hooks) == "table" and restored.hooks.Mobs.ok == true)
+	check("twin: the source JobId is on workspace.TypeTorchTwinSource", SMOKE.workspace.attributes.TypeTorchTwinSource == "source-job-0042")
+	check("twin: the stored prod head is untouched", dataStore.data.heads.prod.assetId == 1001)
+	finish()
+end
+
 if KERNEL_CRASH_MODE then
 	local held = joinPlayer(71, "Held")
 	check("kernel-crash: the kernel errored after the hold: players are held (no character, Hold start)", waitFor("crash", function()
@@ -5272,7 +5533,37 @@ if not SMOKE.kernel then
 	end
 	process.exit(1)
 end
-check("0.5.11: no rehearsal box on a public server", services.ServerStorage:FindFirstChild("TypeTorchRehearsal") == nil)
+do
+	-- 0.5.13: the box exists on public servers too (a twin capture runs there), but rehearsals and twin restores don't.
+	local box = services.ServerStorage:FindFirstChild("TypeTorchRehearsal")
+	check("0.5.13: the box exists on a public server (twin captures)", box ~= nil and box:GetAttribute("Twin") == 1)
+	if box then
+		local asked = 0
+		local function askPublic(action: string, args: any?)
+			asked += 1
+			local id = `public-{asked}`
+			box:SetAttribute("Request", serde.encode("json", { id = id, action = action, args = args or {} }))
+			local reply = nil
+			waitFor(`public reply {id}`, function()
+				local raw = box:GetAttribute("Reply")
+				local decoded = if typeof(raw) == "string" then serde.decode("json", raw) else nil
+				if decoded and decoded.id == id then
+					reply = decoded
+					return true
+				end
+				return false
+			end, 10)
+			return reply or { ok = false, error = "no reply" }
+		end
+		local begun = askPublic("begin", { ticket = { j = "x" } })
+		check("0.5.13: no rehearsal on a public server", not begun.ok and string.find(tostring(begun.error), "public", 1, true) ~= nil)
+		local twinBegun = askPublic("twinBegin", { ticket = { o = "restore" } })
+		check("0.5.13: no twin restore on a public server", not twinBegun.ok and string.find(tostring(twinBegun.error), "public", 1, true) ~= nil)
+		local captured = askPublic("twinCapture", { ticket = { o = "capture", j = "another-job" } })
+		check("0.5.13: an unsigned capture for another job refused", not captured.ok)
+		check("0.5.13: a refused order leaves the public server as it was", SMOKE.workspace.attributes.TypeTorchTest == nil and SMOKE.workspace.attributes.TypeTorchTwin == nil)
+	end
+end
 local s = status()
 check("api.kernelBuild", SMOKE.kernel.kernelBuild == "abc1234")
 check("status: appliedSeq 10", s.appliedSeq == 10)

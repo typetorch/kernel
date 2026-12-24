@@ -87,8 +87,33 @@ under "Owners and owner switches" below.
 
 ## What it does, by version
 
-- Swap rehearsal box (0.5.11, protocol 2): `ServerStorage.TypeTorchRehearsal`, a Configuration on **non-public
-  servers only** (reserved and Studio; a Team Test server started through the Game Server API reads as reserved),
+- Twin (0.5.13, plans/41; `Twin.luau`, the box's attribute `Twin` = 1): `typetorch twin <jobId>` copies a live
+  server's state into a fresh Team Test server on the same place version and build. Same box and attribute protocol as
+  the swap rehearsal below, which since 0.5.13 exists on **every** server (a capture can target a public one), with its
+  own signed ticket `tt1twin` (order `o`, JobId `j`, build `a`, sha256 `h`, base64 length `l`, expiry `x` at most 15
+  minutes ahead, one-time nonce `n`; `Signing.verifyTwin`, main or fallback key):
+  - `twinCapture` (order "capture", any server, once per 30 s): the persist store (every key but `remoteClaude` and
+    `__typetorch*`) and the framework's twin hooks (`api:onTwin`; `handler("snapshot")`) are cleaned (Instances,
+    functions, threads, metatables dropped; mixed tables keep the array part; number keys become strings; cycles cut;
+    each noted), every string containing a secret the kernel knows (settings secrets, remote-claude tokens, the fleet
+    key) becomes `"<redacted>"`, then each part is `SerializationService:SerializeValue`d (at most 4 MiB) and zstd
+    compressed into one `TTW1` container (24 MiB at most): "TTW1", a u32 header length, a JSON header (`meta`: JobId,
+    place version, build, kernel, players count; `parts`; `notes`), the blobs. It is held **in memory only**, base64,
+    for 10 minutes or until `twinRead` (`{capture, offset}`, 1 MiB chunks; no ticket: the capture id is the secret
+    half) has read the last chunk. Nothing is written to a DataStore, MemoryStore or the backend.
+  - `twinBegin` (order "restore", **never on a public server**, once per server, not with a rehearsal): the ticket
+    names the build and the container's hash and length. The server becomes a twin: `appliedSeq` = 2^52 (no deploy
+    moves it off the snapshot's build), fleet / error reports / bundles off, `workspace.TypeTorchTest` and
+    `TypeTorchTwin` true. Then `twinPut` (`{offset, data}`, in order, 1 MiB at most a chunk, never past `l`) and
+    `twinRestore` (`{artifactId}`): the hash is checked, the running generation stops, the persist store becomes the
+    snapshot's (the kernel's keys stay), `workspace.TypeTorchTwinSource` = the source JobId, the build `a` is swapped
+    in through the real `swapTo` (admitted `twin`, prod-channel payloads only on a prod branch) and its hooks get
+    `handler("restore", values)`. The reply has the hooks' report and the capture's notes.
+  - Game code can write `Request` too, but can't sign a ticket: unsigned it can read `status` and a capture whose id
+    it saw in `Reply` (data the game itself holds already).
+- Swap rehearsal box (0.5.11, protocol 2): `ServerStorage.TypeTorchRehearsal`, a Configuration (0.5.11/0.5.12: on
+  non-public servers only; 0.5.13: on every server for the twin capture, the rehearsal actions still refuse a public
+  one) on reserved and Studio servers (a Team Test server started through the Game Server API reads as reserved),
   never replicated. The CLI's swap rehearsal (`typetorch test --cloud`, cli `rehearsal.ts`) runs sandboxed Game Server
   API tasks, which can't require modules or invoke BindableFunctions but can set attributes: a task writes the JSON
   attribute `Request` (`{id, action, args}`) and the kernel answers in `Reply` (asset ids as strings). Without a
@@ -448,6 +473,8 @@ under "Owners and owner switches" below.
 - Tests (Lune; there is no CI test job, run them before a release):
   - `lune run scripts/test-ed25519.luau` (RFC 8032 vectors, SHA-512/256, and the signing rules in
     `scripts/test-signing.luau`), `lune run scripts/test-access.luau`.
+  - `lune run scripts/test-twin.luau` (0.5.13: the twin container: cleaning and its notes, secret redaction, limits,
+    encode/decode refusals, chunked reads and their expiry, the upload's order, length and hash).
   - `lune run scripts/test-fleet.luau` (0.3.9: the fleet sender's backoff, hold and log lines on a fake clock; 0.4.2: a
     `seq` heartbeat goes before queued reports; 0.5.8: `region` from game.ServerRegion, its checks and re-reads).
   - `lune run scripts/test-errors.luau` (0.4.0: templating, fingerprints, per-minute counts, limits, batches, the
@@ -466,7 +493,7 @@ under "Owners and owner switches" below.
     `--dev`, `--vip`, `--bootstrap`, `--bootstrap-only`, `--blind`, `--empty`, `--studio-local` (0.5.4: live reload
     too), `--health`, `--health-prod`, `--lkg-boot`, `--client`, `--fleet`, `--switch`, `--durable`, 0.3.6's `--hold`,
     `--hold-optout`, `--peers`, `--peers-untrusted`, `--backup`, `--recover`, `--teleport`, `--bounce`, `--mid-swap`,
-    `--client-fail`, `--kernel-crash`, `--heads-cap`, `--access`, 0.5.11's `--rehearsal` (the signed-ticket gate), 0.3.7's `--health-config` and `--health-missing`,
+    `--client-fail`, `--kernel-crash`, `--heads-cap`, `--access`, 0.5.11's `--rehearsal` (the signed-ticket gate), 0.5.13's `--twin` (capture, chunked read, signed restore, hooks), 0.3.7's `--health-config` and `--health-missing`,
     0.3.8's `--messaging`, `--messaging-studio`, `--messaging-missing`, `--client-boot`, `--client-own`, `--settings`,
     `--settings-missing` and `--detached`, 0.3.9's `--rollback-prev`, 0.4.0's `--errors` (settings.backend, heartbeats
     with `bu`, a server error and a client batch posted templated with the pid, the budget view), 0.4.2's `--perf`
