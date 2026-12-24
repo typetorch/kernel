@@ -1076,10 +1076,10 @@ services.SerializationService = {
 		SMOKE.serialCount += 1
 		local id = `c{SMOKE.serialCount}`
 		SMOKE.serialized[id] = deepCopy(value)
-		return buffer.fromstring(`VAL:{id}`)
+		return buffer.fromstring(`VAL:{id}{if SMOKE.serialPad then "|" .. SMOKE.serialPad else ""}`)
 	end,
 	DeserializeValue = function(_, data)
-		local id = string.match(buffer.tostring(data), "^VAL:(.+)$")
+		local id = string.match(buffer.tostring(data), "^VAL:([^|]+)")
 		local value = id and SMOKE.serialized[id]
 		if value == nil then
 			error("smoke: unknown serialized value")
@@ -1647,6 +1647,9 @@ if MODES38.twin then
 		end)
 		kernel:persist("remoteClaude", function()
 			return { token = SMOKE.twinSecret }
+		end)
+		kernel:persist("typetorch/admin", function()
+			return { ownCode = "framework-admin-code" }
 		end)
 		kernel:onTwin(function(op)
 			if op == "snapshot" then
@@ -5374,7 +5377,10 @@ if MODES38.twin then
 	local otherJob = capture("TWC1", "smoke-twin-nonce-01")
 	otherJob.j = "smoke-job-9999"
 	check("twin: a capture for another JobId is refused", not ask("twinCapture", { ticket = otherJob }).ok)
+	-- Each serialized value padded by 400 KB: the capture is several 1 MiB chunks (review S1: replies over 50 KB).
+	SMOKE.serialPad = string.rep("p", 400 * 1024)
 	local captured = ask("twinCapture", { ticket = capture("TWC1", "smoke-twin-nonce-01") })
+	SMOKE.serialPad = nil
 	check(`twin: the signed capture runs{if captured.ok then "" else ": " .. tostring(captured.error)}`, captured.ok and typeof(captured.capture) == "string" and (captured.length or 0) > 0 and #(captured.hash or "") == 64)
 	check("twin: the same capture ticket can't be used twice", not ask("twinCapture", { ticket = capture("TWC1", "smoke-twin-nonce-01") }).ok)
 	local again = ask("twinCapture", { ticket = capture("TWC2", "smoke-twin-nonce-03") })
@@ -5394,6 +5400,7 @@ if MODES38.twin then
 		end
 	end
 	local text = table.concat(pieces)
+	check(`twin: a capture over 1 MiB comes back in several reads ({reads}, {captured.length or 0} characters)`, reads >= 2 and (captured.length or 0) > 1024 * 1024)
 	check("twin: the chunks rebuild the capture (length, sha256)", #text > 0 and #text == captured.length and serde.hash("sha256", SMOKE.unb64(text)) == captured.hash)
 	check("twin: a capture read in full is dropped", not ask("twinRead", { capture = captured.capture, offset = 0 }).ok)
 	local container = if #text > 0 then SMOKE.unb64(text) else "TTW1\0\0\0\0"
@@ -5404,7 +5411,7 @@ if MODES38.twin then
 		names[part.name] = true
 	end
 	check("twin: the container is TTW1 with the meta (job, place version, build, kernel)", string.sub(container, 1, 4) == "TTW1" and header.meta.jobId == "smoke-job-0001" and header.meta.placeVersion == 7 and header.meta.assetId == "1001" and header.meta.artifactId == "aaaaaaa-111111" and header.meta.kernel == Constants.KERNEL_VERSION)
-	check("twin: the parts are the persist keys and the hooks; remoteClaude never", names["persist:rounds"] and names["persist:chat"] and names["hook:Mobs"] and names["hook:Clock"] and not names["persist:remoteClaude"])
+	check("twin: the parts are the persist keys and the hooks; remoteClaude never", names["persist:rounds"] and names["persist:chat"] and names["hook:Mobs"] and names["hook:Clock"] and not names["persist:remoteClaude"] and not names["persist:typetorch/admin"])
 	local function noted(pattern: string): boolean
 		for _, note in header.notes do
 			if string.find(note, pattern, 1, true) then

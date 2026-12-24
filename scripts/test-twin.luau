@@ -206,6 +206,13 @@ end
 -- persist keys -------------------------------------------------------------------------------------------------------
 check("remoteClaude never captured", Twin.skipPersistKey("remoteClaude"))
 check("kernel keys never captured", Twin.skipPersistKey("__typetorchRehearsal"))
+check("framework dev-tool keys never captured (typetorch/admin holds the admin code)", Twin.skipPersistKey("typetorch/admin") and Twin.skipPersistKey("typetorch/devtools"))
+do
+	local source = buffer.fromstring("abc")
+	local cleaned = Twin.clean({ b = source })
+	buffer.writestring(source, 0, "xyz")
+	check("a buffer is copied, so a later write by the game doesn't change the snapshot", buffer.tostring(cleaned.b) == "abc")
+end
 check("game keys captured", not Twin.skipPersistKey("rounds") and not Twin.skipPersistKey("cooldowns.v2"))
 
 -- encode / decode --------------------------------------------------------------------------------------------------

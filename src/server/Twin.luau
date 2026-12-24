@@ -36,9 +36,13 @@ Twin.CHUNK = 1024 * 1024 -- base64 characters per box reply / request (attribute
 Twin.HOLD_SECONDS = 10 * 60 -- a capture stays readable this long, then it is dropped
 Twin.REDACTED = "<redacted>"
 
--- The persist keys never captured: the kernel's own (remote-claude's tokens, the rehearsal's scratch key).
+-- The persist keys never captured: the kernel's own (remote-claude's tokens, the rehearsal's scratch key) and the
+-- framework's dev tools (`typetorch/admin` holds the admin panel's own code, `typetorch/devtools`, ...).
 function Twin.skipPersistKey(key: any): boolean
-	return typeof(key) ~= "string" or key == "remoteClaude" or string.sub(key, 1, 11) == "__typetorch"
+	return typeof(key) ~= "string"
+		or key == "remoteClaude"
+		or string.sub(key, 1, 11) == "__typetorch"
+		or string.sub(key, 1, 10) == "typetorch/"
 end
 
 local KEEP_TYPES = {
@@ -100,6 +104,11 @@ function Twin.clean(value: any, secrets: { string }?, path: string?): (any, { st
 				return true, Twin.REDACTED
 			end
 			return true, v
+		elseif kind == "buffer" then
+			-- a copy: the encoder yields between parts, and the game may write to its buffer meanwhile
+			local copy = buffer.create(buffer.len(v))
+			buffer.copy(copy, 0, v)
+			return true, copy
 		elseif KEEP_TYPES[kind] then
 			return true, v
 		elseif kind == "Instance" then
@@ -190,7 +199,10 @@ function Twin.encode(parts: { any }, meta: any, notes: { string }, codec): (buff
 	local header = { v = Twin.VERSION, meta = meta, parts = {}, notes = table.clone(notes) }
 	local blobs: { buffer } = {}
 	local total = 0
-	for _, part in parts do
+	for index, part in parts do
+		if index > 1 and codec.yield then
+			codec.yield() -- the parts are cleaned copies, so the server can run between them
+		end
 		local ok, raw = pcall(codec.serialize, part.value)
 		if not ok then
 			table.insert(header.notes, `{part.name}: not serializable ({tostring(raw)}), skipped`)

@@ -4337,6 +4337,9 @@ do
 				decompress = function(data)
 					return EncodingService:DecompressBuffer(data, Enum.CompressionAlgorithm.Zstd)
 				end,
+				yield = function()
+					task.wait()
+				end,
 				encode = function(value)
 					return HttpService:JSONEncode(value)
 				end,
@@ -4503,6 +4506,9 @@ do
 			twinTicket = { a = data.a, x = data.x, upload = Twin.newUpload(data.l, data.h) }
 			-- A twin keeps the snapshot's build: no deploy is ever "newer" than this seq (finite, so status JSON stays valid).
 			appliedSeq = TWIN_SEQ
+			-- Like a rehearsal: the twin's events and fleet reports never reach the backend as the place's.
+			Registry.muteEvents()
+			pcall(Fleet.closing, 2)
 			Fleet.configure({ active = false })
 			if Errors then
 				Errors.configure({ active = false })
@@ -4585,7 +4591,7 @@ do
 				generation = report.generation,
 				persist = persisted,
 				parts = #header.parts,
-				notes = header.notes,
+				notes = #header.notes, -- a count: the CLI has the notes from the snapshot's header
 				hooks = {},
 			}
 			if not result.ok then
@@ -4743,28 +4749,35 @@ do
 		box:SetAttribute("Protocol", REHEARSAL_PROTOCOL)
 		box:SetAttribute("Twin", 1)
 		box:SetAttribute("Kernel", Constants.KERNEL_VERSION)
-		local handling = false
+		-- 0.5.13: a twinPut request and a twinRead reply carry Twin.CHUNK base64 characters; JSON may escape "/" as
+		-- "\/", so allow twice that (still under the 3 MB attributes checked live).
+		local BOX_LIMIT = 2 * 1024 * 1024 + 8192
+		local HANDLING_LIMIT = 180 -- seconds: a request (a hook that never returns) can't hold the box longer
+		local handlingSince: number? = nil
 		box:GetAttributeChangedSignal("Request"):Connect(function()
 			local raw = box:GetAttribute("Request")
-			if typeof(raw) ~= "string" or #raw > 1024 * 1024 + 8192 then -- 0.5.13: twinPut chunks
+			if typeof(raw) ~= "string" or #raw > BOX_LIMIT then
 				return
 			end
 			local decoded, request = pcall(HttpService.JSONDecode, HttpService, raw)
 			if not decoded or typeof(request) ~= "table" or (typeof(request.id) ~= "string" and typeof(request.id) ~= "number") then
 				return
 			end
-			if handling then
+			if handlingSince and os.clock() - handlingSince < HANDLING_LIMIT then
 				box:SetAttribute("Reply", HttpService:JSONEncode({ id = request.id, ok = false, error = "busy with another request" }))
 				return
 			end
-			handling = true
+			local mine = os.clock()
+			handlingSince = mine
 			task.spawn(function()
 				local ok, result = pcall(handle, request.action, request.args)
-				handling = false
+				if handlingSince == mine then
+					handlingSince = nil
+				end
 				local reply = if ok and typeof(result) == "table" then result else { ok = false, error = tostring(result) }
 				reply.id = request.id
 				local encoded, text = pcall(HttpService.JSONEncode, HttpService, reply)
-				if not encoded or #text > 50000 then
+				if not encoded or #text > (if request.action == "twinRead" then BOX_LIMIT else 50000) then
 					text = HttpService:JSONEncode({ id = request.id, ok = false, error = "reply not encodable or too large" })
 				end
 				pcall(box.SetAttribute, box, "Reply", text)
