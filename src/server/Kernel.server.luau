@@ -4237,7 +4237,7 @@ do
 				assetId = current and current.artifact.assetId or nil,
 				stopDeadline = Constants.STOP_DEADLINE,
 				readyTimeout = Constants.READY_TIMEOUT,
-				busy = busy,
+				busy = busy or pendingHead ~= nil,
 			}
 		elseif action == "swap" then
 			if typeof(args.assetId) ~= "number" then
@@ -4254,10 +4254,10 @@ do
 			-- Wait out a running swap (the boot swap) instead of queuing behind it: a queued head would swap in later
 			-- on its own.
 			local waitUntil = os.clock() + 30
-			while busy and os.clock() < waitUntil do
+			while (busy or pendingHead ~= nil) and os.clock() < waitUntil do
 				task.wait(0.2)
 			end
-			if busy then
+			if busy or pendingHead ~= nil then
 				return { ok = false, error = "another swap is still running after 30 s" }
 			end
 			local started = os.clock()
