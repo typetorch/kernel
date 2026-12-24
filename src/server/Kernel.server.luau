@@ -4211,7 +4211,15 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			end
 			-- 0.3.9: the branch's channel, and the rules when they are stricter (a dev branch on a public server).
 			local rules = if s.rules and s.rules ~= s.channel then `, {s.rules} rules` else ""
-			notice(player, `{s.serverType} server, branch {s.branch} ({s.channel or "?"}{rules}), {if s.generation then s.generation.name else "no generation"}{pinned}, up {s.uptime}s, kernel {s.kernelVersion}{if s.kernelBuild then `@{s.kernelBuild}` else ""}{signing}`)
+			-- 0.5.12: the place version, the server, how this player arrived (a move's bounce count) and soft shutdown counters.
+			local joinOk, joinData = pcall(function()
+				return player:GetJoinData().TeleportData
+			end)
+			local moved = joinOk and typeof(joinData) == "table" and typeof(joinData.TypeTorch) == "table" and joinData.TypeTorch or nil
+			local arrived = if moved then `, arrived by {moved.why or "move"} (bounce {moved.bounce or "?"})` else ""
+			local soft = s.softShutdown
+			local softText = if soft and soft.drain then `, soft shutdown {soft.drain.st}` elseif soft and soft.arrivals then `, soft shutdown arrivals {soft.arrivals.claimed or 0} claimed / {soft.arrivals.restored or 0} restored` else ""
+			notice(player, `{s.serverType} server, branch {s.branch} ({s.channel or "?"}{rules}), {if s.generation then s.generation.name else "no generation"}{pinned}, up {s.uptime}s, kernel {s.kernelVersion}{if s.kernelBuild then `@{s.kernelBuild}` else ""}{signing}, place v{game.PlaceVersion}, job {string.sub(game.JobId, 1, 8)}{arrived}{softText}`)
 		elseif command == "branch" and argument then
 			-- 0.3.4: the owner switches a public server for its lifetime; elsewhere the stored switch (ownerSwitch routes).
 			notice(player, describe(ownerSwitch(player, { branch = argument })))
