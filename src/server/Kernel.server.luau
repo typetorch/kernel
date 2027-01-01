@@ -3990,6 +3990,9 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 				game:GetService("ReplicatedFirst"):FindFirstChild("TypeTorchKernelClient"),
 			}
 			local scrubber = RemoteDebug.scrubber
+			-- backend.exec only from a settings copy a MAIN key verified (Settings.mainVerified): not one the fallback key
+			-- alone took before the key asset loaded, nor one flagged unverified after a key change (audit S1 on this path).
+			local settingsField, settingsMainVerified = Registry.settings.field, Registry.settings.mainVerified
 			RemoteExec.configure({
 				verifyExec = Signing.verifyExec,
 				refreshKeys = Signing.refresh,
@@ -4006,7 +4009,10 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 				require = require,
 				jobId = game.JobId,
 				config = function()
-					local ok, backend = Registry.settingsField("backend")
+					if not settingsMainVerified() then
+						return nil
+					end
+					local ok, backend = settingsField("backend")
 					return if ok and typeof(backend) == "table" then backend.exec else nil
 				end,
 				rules = function()

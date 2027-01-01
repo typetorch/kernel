@@ -142,6 +142,8 @@ end
 
 function RemoteExec.lock()
 	locked = true
+	-- The module table too: a payload can't replace execute, parseConfig, heartbeat or any other field after boot.
+	table.freeze(RemoteExec)
 end
 
 -- Settings ---------------------------------------------------------------------------------------------------------

@@ -426,6 +426,13 @@ function Settings.field(name: string): (boolean, any)
 	return true, good.body[name]
 end
 
+-- 0.6.0 (plans/37 v2, remote exec): whether the copy held was verified by a MAIN key of the loaded key asset and still
+-- verifies (not taken by the fallback key alone, not flagged unverified after a key change). Remote exec reads
+-- backend.exec only from such a copy, the same rule as its snippets' signatures.
+function Settings.mainVerified(): boolean
+	return good ~= nil and good.by == "sig" and not good.unverified
+end
+
 -- status().settings: { state, seq?, at?, age?, verifiedBy?, fields, reads, error?, errorAt?, refused? }. Never a value.
 function Settings.status()
 	local fields = {}

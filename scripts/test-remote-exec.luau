@@ -937,6 +937,21 @@ do
 	end })
 	check("lock: configure refuses once locked", not configured)
 	check("lock: _reset is test-only (refused once locked)", not pcall(RemoteExec._reset))
+	check("lock: the module table is frozen (no field can be replaced)", not pcall(function()
+		RemoteExec.parseConfig = function()
+			return { enabled = true, rules = { "dev", "prod" } }
+		end
+	end) and not pcall(function()
+		RemoteExec.heartbeat = function()
+			return nil
+		end
+	end) and table.isfrozen(RemoteExec))
+	local savedConfig = execConfig
+	execConfig = nil
+	offset += 61
+	local off = exec(req("return 1"))
+	check("lock: settings off -> still disabled after the tamper attempts", refusedWith(off, "disabled"), off and off.error)
+	execConfig = savedConfig
 	offset += 61
 	local args = request("return 'still checked'")
 	args.sig = string.rep("A", 86) .. "=="

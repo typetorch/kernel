@@ -1,7 +1,8 @@
 -- // TypeTorch kernel 0.6.0 (plans/37 "Contract v2"): Fiu (MIT, TheGreatSageEqualToHeaven), Source.lua at commit
 -- // fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b, with these changes only (grep "TypeTorch" for each):
 -- //   1. interruptHook also runs on every TAKEN backward jump (JUMP, JUMPIF*, JUMPIFEQ/LE/LT and their NOT forms,
--- //      JUMPXEQK*, with D < 0), not only JUMPBACK / loops / calls, so no loop shape escapes the interrupt budget;
+-- //      JUMPXEQK*, and the loop PREP ops FORNPREP / FORGPREP* and CMPPROTO, with D < 0), on top of JUMPBACK, JUMPX,
+-- //      the loop ops and calls, so hand-edited signed bytecode can't loop around the interrupt budget;
 -- //   2. luau_deserialize refuses counts and lengths the remaining bytes can't hold ("bad bytecode: ...") instead of
 -- //      allocating tables for them (table.create with an absurd size).
 -- // Environment changes in the VM are not supposed to alter the behaviour of the VM so we localise globals beforehand
@@ -1263,10 +1264,16 @@ local function luau_load(module, env, luau_settings)
 
 					if step > 0 then
 						if not (index <= limit) then
+							if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+								interruptHook(stack, debugging, proto, module, upvals)
+							end
 							pc += inst.D
 						end
 					else
 						if not (limit <= index) then
+							if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+								interruptHook(stack, debugging, proto, module, upvals)
+							end
 							pc += inst.D
 						end
 					end
@@ -1333,6 +1340,9 @@ local function luau_load(module, env, luau_settings)
 						error(string_format("attempt to iterate over a %s value", type(stack[inst.A]))) -- FORGPREP_INEXT encountered non-function value
 					end
 
+					if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+						interruptHook(stack, debugging, proto, module, upvals)
+					end
 					pc += inst.D
 				elseif op == 60 then --[[ FASTCALL3 ]]
 					--[[ Skipped ]]
@@ -1342,6 +1352,9 @@ local function luau_load(module, env, luau_settings)
 						error(string_format("attempt to iterate over a %s value", type(stack[inst.A]))) -- FORGPREP_NEXT encountered non-function value
 					end
 
+					if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+						interruptHook(stack, debugging, proto, module, upvals)
+					end
 					pc += inst.D
 				elseif op == 63 then --[[ GETVARARGS ]]
 					local A = inst.A
@@ -1467,6 +1480,9 @@ local function luau_load(module, env, luau_settings)
 						end
 					end
 
+					if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+						interruptHook(stack, debugging, proto, module, upvals)
+					end
 					pc += inst.D
 				elseif op == 77 then --[[ JUMPXEQKNIL ]]
 					local kn = inst.KN
@@ -1527,6 +1543,9 @@ local function luau_load(module, env, luau_settings)
 					pc += 1 --// adjust for aux
 				elseif op == 88 then --[[ CMPPROTO ]]
 					--// VM function IDs are unavailable to Fiu; take the guarded fallback.
+					if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+						interruptHook(stack, debugging, proto, module, upvals)
+					end
 					pc += inst.D --// AUX plus mismatch jump
 				elseif op == 89 then --[[ FASTPCALL ]]
 					--// Execute the fallback instructions and CALL normally.

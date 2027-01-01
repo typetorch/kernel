@@ -58,7 +58,7 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
 - `src/server/vendor/fiu/`: the [Fiu](https://github.com/TheGreatSageEqualToHeaven/Fiu) Luau bytecode interpreter (MIT,
   TheGreatSageEqualToHeaven), `Source.lua` at commit `fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b` as `Fiu.luau`, see its
   `LICENSE`, with two hardening changes listed in its header (plans/37 v2: the interrupt hook on every taken backward
-  jump; the deserializer refuses counts larger than the bytecode). 0.6.0 remote exec (`RemoteExec`, plans/37) runs
+  jump, including the loop PREP ops and CMPPROTO; the deserializer refuses counts larger than the bytecode). 0.6.0 remote exec (`RemoteExec`, plans/37) runs
   signed bytecode in it (no `loadstring`); update it only to another pinned commit, re-apply those two changes and
   re-run `scripts/test-remote-exec.luau`.
 - The npm package ships `src`, `scripts/check.luau`, `place.project.json`, `rokit.toml`, `README.md` and `LICENSE`
@@ -450,7 +450,8 @@ under "Owners and owner switches" below.
     `prod`, the tier the signer meant; v1's `tt1exec` is not accepted). Args: `{ v = 2, id, h, exp, engine = "vm",
     timeout, rules, bytecode, sig, label? }`.
   - Off unless the signed settings say `backend.exec = { enabled = true, rules = { "dev" } }` (add `"prod"` for
-    prod-rules servers).
+    prod-rules servers), read only from a settings copy a main key verified and that still verifies (not one the
+    fallback key alone took before the key asset loaded, nor one flagged unverified after a key change).
   - Checks in order, each a refusal code: `disabled`, `rules`, `bad_request`, `wrong_job`, `rules_mismatch` (the signed
     rules aren't this server's effective rules), `expired` / `too_far` (exp at most 180 s ahead), `replay` (last 256
     ids), `hash`, `keys_pending` (the key asset hasn't loaded here yet), `signature` (one key asset re-read), `busy` (one
@@ -471,8 +472,8 @@ under "Owners and owner switches" below.
     tier) and `xr` (exec runs on this server, omitted while 0; a server with `xr` > 0 is "exec'd": treat it as untrusted
     until it closes). `x` stays the A/B experiment flag.
   - Tampering: the kernel captures what exec calls (the Signing functions, Fiu's entry points, the scrubber,
-    `RemoteExec.execute` / `.info`) before any payload runs, then `RemoteExec.lock()`: a later `configure` or `_reset`
-    (test-only) errors. Honest limit: a signed snippet is full trust on the server; these stop accidents and casual
+    `RemoteExec.execute` / `.info`) before any payload runs, then `RemoteExec.lock()` freezes the module: a later
+    `configure`, `_reset` (test-only) or field replacement errors. Fiu is required at boot for this (every server). Honest limit: a signed snippet is full trust on the server; these stop accidents and casual
     tampering, not a determined signer. Protection against a rogue agent on the owner's PC is detection (the backend's
     audit and alert on every exec), as for deploys.
 - Debug bundles (0.5.3; `src/server/Bundle.luau`, optional): when this server fails, or shuts down after a failure, it

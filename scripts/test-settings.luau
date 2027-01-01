@@ -153,6 +153,7 @@ do
 	check("fallback window: the fallback-only copy is taken", waitFor(function()
 		return Settings.current() ~= nil
 	end) and Settings.status().verifiedBy == "sigF" and Settings.current().defaultBranch == "evil")
+	check("mainVerified (0.6.0, remote exec): false for a copy the fallback key alone took", Settings.mainVerified() == false)
 	keys.loaded = true
 	Settings.recheck()
 	check("recheck: no longer verifies, the stored record doesn't either: dropped, listeners hear nil", waitFor(function()
@@ -164,6 +165,7 @@ do
 	stored = record(8, '{"defaultBranch":"prod"}', "M1", "F")
 	Settings.refresh(0)
 	check("a good record after the drop is taken", Settings.current() ~= nil and Settings.current().defaultBranch == "prod" and Settings.status().state == "ok")
+	check("mainVerified: true for a copy a main key verified", Settings.mainVerified() == true)
 end
 
 -- 3. Taken by a main key that a rotation then revokes: kept (flagged) until the re-signed record replaces it ----------
@@ -181,6 +183,7 @@ do
 	check("recheck: a copy a main key signed is kept, flagged unverified", waitFor(function()
 		return reads == 2 and Settings.status().refused ~= nil
 	end) and Settings.current() ~= nil and Settings.status().unverified == true)
+	check("mainVerified: false while the copy held is flagged unverified (its key was rotated out)", Settings.mainVerified() == false)
 	stored = record(4, '{"defaultBranch":"prod","game":{"x":1}}', "M2", "F") -- keys rotate re-signs (seq + 1)
 	Settings.refresh(0)
 	check("the re-signed record replaces it; no longer flagged", Settings.status().seq == 4 and Settings.status().unverified == nil)
@@ -204,6 +207,7 @@ do
 	keys.loaded = true
 	Settings.recheck()
 	check("recheck: verified by a main key now", Settings.status().verifiedBy == "sig")
+	check("mainVerified: true once a main key verified the fallback-taken copy", Settings.mainVerified() == true)
 	keys.mainKeys = { M2 = true }
 	Settings.recheck()
 	check("recheck: then kept through a rotation", waitFor(function()
