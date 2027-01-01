@@ -7,6 +7,9 @@
 --     fleet? = { url, token }, analytics? = { ...sink settings }, game? = { [key] = JSON },
 --     backend? = { url, key, analytics? = { flushSeconds, recordShare } } (0.4.0, plans/21: one backend, one key; it
 --     replaces fleet and analytics, which the CLI keeps writing for one release so 0.3.x kernels keep working) }
+--   0.6.0 (plans/37): backend.exec? = { enabled: boolean, rules?: ("dev" | "prod")[] } turns remote exec on (default off;
+--   rules default { "dev" }); parsed by RemoteExec.parseConfig, which ignores anything else in it (`typetorch exec
+--   enable [--prod]` / `exec disable` write it).
 -- `sig` / `sigF` are the main and fallback prod keys' Ed25519 signatures of
 --   "tt1settings" \n seq \n at \n body
 -- (Signing.settingsCanonical), checked by the same strict rule as signed deploys (Signing.verify). The body is signed as

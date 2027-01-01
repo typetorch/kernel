@@ -1176,7 +1176,7 @@ end
 
 local kernelFolder = newInstance("Folder", "TypeTorchKernel")
 kernelFolder.Parent = services.ServerScriptService
-for name, file in { Kernel = "Kernel.server.luau", Api = "Api.luau", Access = "Access.luau", Logs = "Logs.luau", Registry = "Registry.luau", Fleet = "Fleet.luau", Fallback = "Fallback.luau", SoftShutdown = "SoftShutdown.luau", Health = "Health.luau", Messaging = "Messaging.luau", Budget = "Budget.luau", Errors = "Errors.luau", RemoteDebug = "RemoteDebug.luau", LiveDebug = "LiveDebug.luau", Bundle = "Bundle.luau", Twin = "Twin.luau", Settings = "Settings.luau", Transport = "Transport.luau", Signing = "Signing.luau" } do
+for name, file in { Kernel = "Kernel.server.luau", Api = "Api.luau", Access = "Access.luau", Logs = "Logs.luau", Registry = "Registry.luau", Fleet = "Fleet.luau", Fallback = "Fallback.luau", SoftShutdown = "SoftShutdown.luau", Health = "Health.luau", Messaging = "Messaging.luau", Budget = "Budget.luau", Errors = "Errors.luau", RemoteDebug = "RemoteDebug.luau", RemoteExec = "RemoteExec.luau", LiveDebug = "LiveDebug.luau", Bundle = "Bundle.luau", Twin = "Twin.luau", Settings = "Settings.luau", Transport = "Transport.luau", Signing = "Signing.luau" } do
 	sourceInstance(if name == "Kernel" then "Script" else "ModuleScript", name, `src/server/{file}`).Parent = kernelFolder
 end
 local entryTemplate = sourceInstance("Script", "Entry", "src/server/Entry.server.luau")
@@ -1189,6 +1189,12 @@ for _, file in fs.readDir("src/server/vendor/ed25519") do
 	if string.sub(file, -5) == ".luau" then
 		sourceInstance("ModuleScript", string.sub(file, 1, -6), `src/server/vendor/ed25519/{file}`).Parent = ed
 	end
+end
+-- 0.6.0 (plans/37): the Fiu VM for remote exec.
+do -- (scoped: the main chunk is at Luau's 200-local limit)
+	local fiuFolder = newInstance("Folder", "fiu")
+	fiuFolder.Parent = vendor
+	sourceInstance("ModuleScript", "Fiu", "src/server/vendor/fiu/Fiu.luau").Parent = fiuFolder
 end
 local shared = newInstance("Folder", "TypeTorchKernelShared")
 shared.Parent = services.ReplicatedStorage
@@ -5231,6 +5237,21 @@ if MODES38.remoteDebug then
 	check("remote debug: a Roblox user who isn't an owner is refused; the creator is an owner", a7 ~= nil and a7.ok == false and a7.error == "owners_only" and a8 ~= nil and a8.ok == true)
 	local a9 = answer("a9")
 	check("remote debug: a framework op without the generation's hook says not supported", a9 ~= nil and a9.ok == false and string.find(a9.error, "not_supported", 1, true) ~= nil)
+	-- 0.6.0 (plans/37): remote exec through the real kernel wiring. The smoke settings have no backend.exec: `exec` is
+	-- refused as disabled before anything else; status().remoteDebug.exec reports it off with the default rules. The
+	-- framework's in-process env op is never reachable over the wire.
+	rd.queue = {
+		command("e1", "exec", { v = 1, id = string.rep("a", 32), h = string.rep("b", 64), exp = 1, engine = "vm", timeout = 10, bytecode = "AAAA", sig = "x" }),
+		command("e2", "exec.env"),
+	}
+	check("remote exec: an exec without backend.exec in the signed settings is refused as disabled", waitFor("exec answer", function()
+		return answer("e1") ~= nil and answer("e2") ~= nil
+	end, 4) and answer("e1").ok == false and answer("e1").error == "disabled", answer("e1") and answer("e1").error)
+	check("remote exec: exec.env (live tables) is not an op over the wire", answer("e2") ~= nil and answer("e2").ok == false and string.find(answer("e2").error, "op_not_allowed", 1, true) ~= nil)
+	check("remote exec: status().remoteDebug.exec = off, rules dev, one refusal counted", (function()
+		local info = SMOKE.kernel:status().remoteDebug.exec
+		return info ~= nil and info.enabled == false and info.rules[1] == "dev" and #info.rules == 1 and info.refused.disabled == 1 and info.runs == 0
+	end)())
 	-- The running generation installs its hook (the framework does it in its devtools); an answer holding the key.
 	local calls = {}
 	SMOKE.kernel:onRemoteDebug(function(op, args, caller)

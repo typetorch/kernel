@@ -37,6 +37,10 @@
 -- and secret scrubbing as every op; args at most RD_GAME_ARGS_MAX bytes of JSON. Read-only is the game's promise: the
 -- kernel can't check what a game's handler does. While a session polls, LiveDebug.luau samples and posts the streams
 -- (deps.onSession tells it when a session starts and stops).
+--
+-- 0.6.0 (plans/37, remote exec): the kernel op `exec` (RemoteExec.luau) runs a Luau snippet SIGNED by a trusted prod key
+-- (checked there, with the settings' backend.exec switch), within its own deadline (up to EXEC_TIMEOUT_MAX s: runAll
+-- waits that long for it) and answer cap (EXEC_RESULT_MAX); RemoteExec writes its own log line.
 
 local Constants = require(game:GetService("ReplicatedStorage"):WaitForChild("TypeTorchKernelShared"):WaitForChild("Constants"))
 
@@ -77,6 +81,8 @@ local deps = {
 	spawn = function(fn, ...)
 		task.spawn(fn, ...)
 	end,
+	-- 0.6.0: () -> RemoteExec.info(), or nil without the module.
+	execInfo = nil,
 	-- Sends a kernel message to one client (Transport.kernelSend).
 	kernelSend = function(_player, _channel, ...) end,
 	clock = os.clock,
@@ -481,35 +487,54 @@ function RemoteDebug.run(command: any)
 		return { id = id, ok = false, error = "the answer can't be encoded as JSON", ms = ms }
 	end
 	local scrubbed, redacted = RemoteDebug.scrub(encoded, secrets)
-	if #scrubbed > (Constants.RD_RESULT_MAX or 200000) then
+	local max = if op == "exec" then (Constants.EXEC_RESULT_MAX or 262144) else (Constants.RD_RESULT_MAX or 200000)
+	if #scrubbed > max then
 		stats.failed += 1
-		return { id = id, ok = false, error = `the answer is too large ({math.ceil(#scrubbed / 1024)} KB, at most {math.floor((Constants.RD_RESULT_MAX or 200000) / 1024)} KB): ask for less`, ms = ms }
+		return { id = id, ok = false, error = `the answer is too large ({math.ceil(#scrubbed / 1024)} KB, at most {math.floor(max / 1024)} KB): ask for less`, ms = ms }
 	end
 	stats.answered += 1
 	stats.redacted += redacted
 	local who = if caller.kind == "roblox" then `owner {caller.userId}` else "the admin token"
-	deps.print(`[TypeTorch] remote debug: {op} by {who} ({ms} ms{if redacted > 0 then `, {redacted} secret(s) redacted` else ""})`)
+	if op ~= "exec" then -- 0.6.0: RemoteExec writes one line per exec itself
+		deps.print(`[TypeTorch] remote debug: {op} by {who} ({ms} ms{if redacted > 0 then `, {redacted} secret(s) redacted` else ""})`)
+	end
 	return { id = id, ok = true, json = scrubbed, ms = ms, redacted = if redacted > 0 then redacted else nil }
 end
 
--- Runs a poll's commands at once, each on a kernel thread; waits for all (at most RD_OP_TIMEOUT s). Answers, in order.
+-- How long runAll waits for `command`: RD_OP_TIMEOUT s; 0.6.0: an exec gets its own timeout (at most EXEC_TIMEOUT_MAX)
+-- plus a few seconds for its framework env and answer.
+local function commandTimeout(command: any): number
+	local base = Constants.RD_OP_TIMEOUT or 10
+	if typeof(command) == "table" and command.op == "exec" then
+		local args = if typeof(command.args) == "table" then command.args else {}
+		local timeout = if typeof(args.timeout) == "number" then args.timeout else (Constants.EXEC_TIMEOUT_DEFAULT or 10)
+		return math.max(base, math.clamp(timeout, 1, Constants.EXEC_TIMEOUT_MAX or 30) + 5)
+	end
+	return base
+end
+
+-- Runs a poll's commands at once, each on a kernel thread; waits for all (at most RD_OP_TIMEOUT s; an exec its own
+-- timeout + 5 s). Answers, in order.
 function RemoteDebug.runAll(commands: { any })
 	local answers = {}
 	local pending = 0
 	local slots = {}
+	local started = deps.clock()
+	local wait = 0
 	for index, command in commands do
 		if index > 16 then
 			break
 		end
 		pending += 1
-		slots[index] = { done = false, command = command }
+		wait = math.max(wait, commandTimeout(command))
+		slots[index] = { done = false, command = command, deadline = started + commandTimeout(command) }
 		deps.spawn(function()
 			local ok, answer = pcall(RemoteDebug.run, command)
 			slots[index].answer = if ok then answer else { id = if typeof(command) == "table" then command.id else nil, ok = false, error = "internal error" }
 			slots[index].done = true
 		end)
 	end
-	local deadline = deps.clock() + (Constants.RD_OP_TIMEOUT or 10)
+	local deadline = started + wait
 	while deps.clock() < deadline do
 		local open = false
 		for _, slot in slots do
@@ -531,7 +556,7 @@ function RemoteDebug.runAll(commands: { any })
 			end
 		elseif typeof(slot.command) == "table" and typeof(slot.command.id) == "string" then
 			stats.timeouts += 1
-			table.insert(answers, { id = slot.command.id, ok = false, error = `timeout: the op took over {Constants.RD_OP_TIMEOUT or 10} s` })
+			table.insert(answers, { id = slot.command.id, ok = false, error = `timeout: the op took over {math.floor(slot.deadline - started + 0.5)} s` })
 		end
 	end
 	return answers
@@ -737,6 +762,12 @@ function RemoteDebug.info()
 		lastOp = stats.lastOp,
 		lastError = stats.lastError,
 		lastErrorAt = stats.lastErrorAt,
+		-- 0.6.0 (plans/37): remote exec ({ enabled, rules, engines, runs, running, refused = { [code] = count }, last? =
+		-- { id8, ok, ms, at } }; never the code or a result). nil when the kernel has no RemoteExec module.
+		exec = if deps.execInfo then (function()
+			local ok, info = pcall(deps.execInfo)
+			return if ok then info else nil
+		end)() else nil,
 	}
 end
 

@@ -20,6 +20,7 @@
 --   pin messages (TypeTorch/pin):     tt1pin \n b \n a \n jobs \n pct \n by \n t \n unpin
 --   the settings record (0.3.8):      tt1settings \n seq \n at \n body   (body = the exact JSON text stored; plans/20)
 --   soft shutdown orders (0.5.14):    tt1ss \n pl \n pv \n by \n t \n n   (pl = the place id; n = the nonce, letters and digits)
+--   a remote exec request (0.6.0):    tt1exec \n id \n j \n h \n exp \n engine \n timeout   (plans/37 "Contract v1")
 -- Integers in base 10 (string.format("%d"): no sign, exponent, leading zeros or fraction); `r` is "1" (rollback),
 -- "resign" (the CLI re-signed the head after `keys rotate`: same asset, new seq) or ""; `unpin` is "1" or ""; absent
 -- optional fields are ""; `jobs` is the job ids joined by "," in message order.
@@ -40,6 +41,7 @@ local TWIN_TAG = "tt1twin"
 local SOFT_TAG = "tt1ss"
 -- 0.5.15: a ticket that also names the branch the server takes the candidate under (`b`, preview).
 local REHEARSAL_BRANCH_TAG = "tt1rehearsal2"
+local EXEC_TAG = "tt1exec"
 
 -- Minimum seconds between two key asset reads, by reason. Rekey hints are unsigned (anyone in the universe can send
 -- one) and failed signatures can be provoked, so both are rate-limited; a hint inside the window is not lost (the
@@ -181,6 +183,46 @@ function Signing.softCanonical(fields): (string?, string?)
 		return nil, "missing or bad signed field (pl, pv, by, t, n)"
 	end
 	return table.concat({ SOFT_TAG, pl, pv, by, t, n }, "\n"), nil
+end
+
+-- 0.6.0 (plans/37, remote exec): the signed string of an exec request ({ id, j, h, exp, engine, timeout }): id = 32
+-- lowercase hex, j = the target JobId ([A-Za-z0-9-], 1-64), h = SHA-256 of the bytecode (64 lowercase hex), exp = unix
+-- seconds, engine = "vm", timeout = whole seconds 1-30. nil and a reason when a field is missing or bad.
+function Signing.execCanonical(fields): (string?, string?)
+	if typeof(fields) ~= "table" then
+		return nil, "no fields"
+	end
+	local id, j, h, engine = fields.id, fields.j, fields.h, fields.engine
+	if typeof(id) ~= "string" or not string.match(id, "^%x+$") or #id ~= 32 or string.lower(id) ~= id then
+		return nil, "bad id"
+	end
+	if typeof(j) ~= "string" or #j < 1 or #j > 64 or not string.match(j, "^[%w%-]+$") then
+		return nil, "bad j"
+	end
+	if typeof(h) ~= "string" or #h ~= 64 or not string.match(h, "^%x+$") or string.lower(h) ~= h then
+		return nil, "bad h"
+	end
+	local exp, timeout = decimal(fields.exp), decimal(fields.timeout)
+	if not exp then
+		return nil, "bad exp"
+	end
+	if not timeout or fields.timeout < 1 or fields.timeout > 30 then
+		return nil, "bad timeout"
+	end
+	if engine ~= "vm" then
+		return nil, "bad engine"
+	end
+	return table.concat({ EXEC_TAG, id, j, h, exp, engine, timeout }, "\n"), nil
+end
+
+-- An exec request: canonical string + signatures, under the same rule as deploys (sig once the key asset loaded, else
+-- sigF against the fallback key).
+function Signing.verifyExec(fields, sig: any, sigF: any): (boolean, string?, string?)
+	local canonical, why = Signing.execCanonical(fields)
+	if not canonical then
+		return false, why, nil
+	end
+	return Signing.verify(canonical, sig, sigF)
 end
 
 -- A key's short fingerprint: the first 8 hex digits of the SHA-256 of its raw 32 bytes (the CLI prints the same).

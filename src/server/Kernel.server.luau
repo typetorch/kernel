@@ -68,6 +68,10 @@
 -- `cv`, the declarations as `xh` / `xd`), read-only commands (op `game.<name>` through remote debug's checks) and streams
 -- (sampled with the built-in `positions` and posted to /v1/fleet/streams while the server is watched); a live map wake
 -- { k = "lm" } on TypeTorch/deploy or a heartbeat reply's lm = 1 posts positions every 3 s (the explorer's /live).
+-- 0.6.0 (plans/37, remote exec; RemoteExec.luau + vendor/fiu): the remote-debug op `exec` runs a Luau snippet signed by
+-- a trusted prod key (Signing.verifyExec, the same trust roots as deploys) where the signed settings' backend.exec
+-- allows it ({ enabled, rules = { "dev" } | { "dev", "prod" } }; default off), in the vendored Fiu VM on a kernel
+-- thread with an interrupt budget and a deadline; status().remoteDebug.exec counts runs and refusals.
 
 -- 0.3.2 (boot budget): every boot wait and cap counts from here.
 local kernelStartedAt = os.clock()
@@ -3939,7 +3943,77 @@ do -- (scoped: the main chunk is near Luau's 200-local limit)
 			return Errors.info()
 		end,
 	}
+	-- 0.6.0 (plans/37): REMOTE EXEC (RemoteExec.luau): op `exec` runs a snippet signed by a trusted prod key, where the
+	-- signed settings' backend.exec allows it, in the vendored Fiu VM on a kernel thread. Without the module (a place
+	-- project that lists the kernel's files one by one) the op answers not_supported.
+	local execModule = script.Parent:FindFirstChild("RemoteExec")
+	local RemoteExec = if execModule then require(execModule) else nil
+	if RemoteExec then
+		local vendorFolder = script.Parent:FindFirstChild("vendor")
+		RemoteExec.configure({
+			signing = Signing,
+			sha256 = require(script.Parent.vendor.ed25519.SHA256),
+			-- Loaded on the first exec (about 1,500 lines): servers that never run one never load it.
+			fiu = function()
+				local fiuFolder = vendorFolder and vendorFolder:FindFirstChild("fiu")
+				local module = fiuFolder and fiuFolder:FindFirstChild("Fiu")
+				return if module then require(module) else nil
+			end,
+			jobId = game.JobId,
+			config = function()
+				local ok, backend = Registry.settingsField("backend")
+				return if ok and typeof(backend) == "table" then backend.exec else nil
+			end,
+			rules = function()
+				if current then
+					return current.rules
+				end
+				return if myBranch then rulesFor(myBranch, nil) else "prod"
+			end,
+			spawn = spawnOnKernel,
+			framework = function()
+				return current and current.remoteDebugHandler
+			end,
+			globals = function()
+				return {
+					game = game, workspace = workspace, Workspace = workspace, Enum = Enum, Instance = Instance,
+					Axes = Axes, BrickColor = BrickColor, CatalogSearchParams = CatalogSearchParams, CFrame = CFrame,
+					Color3 = Color3, ColorSequence = ColorSequence, ColorSequenceKeypoint = ColorSequenceKeypoint,
+					DateTime = DateTime, DockWidgetPluginGuiInfo = DockWidgetPluginGuiInfo, Faces = Faces,
+					FloatCurveKey = FloatCurveKey, Font = Font, NumberRange = NumberRange, NumberSequence = NumberSequence,
+					NumberSequenceKeypoint = NumberSequenceKeypoint, OverlapParams = OverlapParams, Path2DControlPoint = Path2DControlPoint,
+					PathWaypoint = PathWaypoint, PhysicalProperties = PhysicalProperties, Random = Random, Ray = Ray,
+					RaycastParams = RaycastParams, Rect = Rect, Region3 = Region3, Region3int16 = Region3int16,
+					RotationCurveKey = RotationCurveKey, SharedTable = SharedTable, TweenInfo = TweenInfo, UDim = UDim,
+					UDim2 = UDim2, Vector2 = Vector2, Vector2int16 = Vector2int16, Vector3 = Vector3, Vector3int16 = Vector3int16,
+					settings = settings, UserSettings = UserSettings, version = version, wait = wait, delay = delay,
+					spawn = spawn,
+				}
+			end,
+			players = function()
+				return Players:GetPlayers()
+			end,
+			vectorCtor = function(x, y, z)
+				return Vector3.new(x, y, z)
+			end,
+			encode = function(value)
+				return HttpService:JSONEncode(value)
+			end,
+			wait = function(seconds)
+				return task.wait(seconds)
+			end,
+			print = print,
+			warn = warn,
+		})
+		ops.exec = function(args, caller)
+			return RemoteExec.execute(args, caller)
+		end
+	else
+		warn("[TypeTorch] TypeTorchKernel.RemoteExec is missing (map src/server/RemoteExec.luau in the place project): no remote exec on this server")
+	end
 	RemoteDebug.configure({
+		-- 0.6.0: status().remoteDebug.exec ({ enabled, rules, engines, runs, running, refused = { [code] = count }, last? }).
+		execInfo = if RemoteExec then RemoteExec.info else nil,
 		http = Budget.wrap(HttpService, "kernel", "http", "debug"), -- counted for the budget view
 		jobId = game.JobId,
 		active = game.JobId ~= "" and serverType() ~= "studio",

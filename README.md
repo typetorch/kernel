@@ -42,10 +42,11 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   mounting, swaps with soft + hard stop, automatic rollback, `/tt`), `Api` (the server generation API), `Registry`
   (in-game DataStore / MemoryStore heads), `Settings` (the signed settings), `Signing` (Ed25519 rules), `Access` (dev
   access), `Transport` (stable remotes), `Logs`, `Fleet` (the fleet API sender), `Fallback`, `Health`, `Messaging`,
-  `Budget`, `Errors`, `RemoteDebug`, `LiveDebug`, `Bundle`, `SoftShutdown`, `vendor/` and `Entry` (disabled template, cloned per
-  generation). A place project that maps these files one by one must map `Fleet` (0.3.2), `Fallback` (0.3.6), `Health`
-  (0.3.7) and `Messaging` (0.3.8), `Budget` and `Errors` (0.4.0), `RemoteDebug` (0.5.0), `Bundle` (0.5.3) and
-  `LiveDebug` (0.5.7) and `SoftShutdown` (0.5.14) too; without them the kernel boots without that part and says so.
+  `Budget`, `Errors`, `RemoteDebug`, `RemoteExec`, `LiveDebug`, `Bundle`, `SoftShutdown`, `vendor/` and `Entry` (disabled
+  template, cloned per generation). A place project that maps these files one by one must map `Fleet` (0.3.2), `Fallback`
+  (0.3.6), `Health` (0.3.7) and `Messaging` (0.3.8), `Budget` and `Errors` (0.4.0), `RemoteDebug` (0.5.0), `Bundle`
+  (0.5.3), `LiveDebug` (0.5.7), `SoftShutdown` (0.5.14) and `RemoteExec` (0.6.0) too; without them the kernel boots
+  without that part and says so.
 - `src/shared/` → `ReplicatedStorage.TypeTorchKernelShared`: `Constants`, `ClientApi` (the client generation API),
   `ClientEntry` template.
 - `src/client/` → `ReplicatedFirst.TypeTorchKernelClient`: the holding screen, follows `ActiveGeneration`, swaps client
@@ -54,6 +55,10 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   place.project.json -o build/place.rbxl` builds it locally; `typetorch kernel deploy` builds and publishes it.
 - `src/server/vendor/ed25519/`: Ed25519 verify and SHA-512/SHA-256 from
   [rbx-cryptography](https://github.com/daily3014/rbx-cryptography) 3.1.4 (MIT, daily3014), see its `LICENSE`.
+- `src/server/vendor/fiu/`: the [Fiu](https://github.com/TheGreatSageEqualToHeaven/Fiu) Luau bytecode interpreter (MIT,
+  TheGreatSageEqualToHeaven), `Source.lua` at commit `fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b` unchanged as `Fiu.luau`,
+  see its `LICENSE`. 0.6.0 remote exec (`RemoteExec`, plans/37) runs signed bytecode in it (no `loadstring`); update it
+  only to another pinned commit and re-run `scripts/test-remote-exec.luau`.
 - The npm package ships `src`, `scripts/check.luau`, `place.project.json`, `rokit.toml`, `README.md` and `LICENSE`
   (no tests or smoke vectors).
 
@@ -435,6 +440,19 @@ under "Owners and owner switches" below.
     really watched, so a forged wake costs one poll. Another JobId's or a malformed wake is ignored, one per
     `RD_WAKE_GAP` (10) s at most, none without a backend in the settings; it never becomes `status().lastMessage`.
     `status().remoteDebug.wakes` / `wakesIgnored` / `lastWakeAt` count them. Older kernels ignore the message (no branch).
+- Remote exec (0.6.0, plans/37; `src/server/RemoteExec.luau` + `src/server/vendor/fiu`, optional): the remote-debug op
+  `exec` runs a Luau snippet on this server, compiled to bytecode by `typetorch exec` on the owner's PC and **signed** by
+  a prod key the kernel trusts (the deploy trust roots: `sig` once the key asset loaded, else `sigF`; the backend's
+  admin token alone can't run code). Signed text: `tt1exec\n<id>\n<JobId>\n<sha256(bytecode)>\n<exp>\nvm\n<timeout>`.
+  Off unless the signed settings say `backend.exec = { enabled = true, rules = { "dev" } }` (add `"prod"` for prod-rules
+  servers). Checks in order, each a refusal code: `disabled`, `rules`, `bad_request`, `wrong_job`, `expired` /
+  `too_far`, `replay` (last 256 ids), `hash`, `signature` (one key asset re-read), `busy` (one at a time),
+  `rate_limited` (6 a minute). The run: the vendored Fiu VM (no `loadstring`) on a kernel thread, a fresh environment
+  (`game`, `workspace`, the datatypes, `task`, the standard libraries, captured `print` / `warn`, `inspect`, `players`,
+  and the running framework's `TypeTorch` / `modules` through `api:onRemoteDebug` op `exec.env`), at most 5,000,000
+  interrupts and `timeout` s (1-30, default 10). Answer: `{ ok, returns, output, error?, traceback?, ms, interrupts,
+  engine, truncated?, notes? }`, capped and scrubbed like every remote-debug answer. `status().remoteDebug.exec` =
+  `{ enabled, rules, engines, runs, running, refused, last? }`; one `[TypeTorch] exec <id8> ...` log line per request.
 - Debug bundles (0.5.3; `src/server/Bundle.luau`, optional): when this server fails, or shuts down after a failure, it
   posts what happened to `POST <url>/v1/fleet/bundle` (the same backend and key as the fleet API) by itself, so the
   owner can see it without watching: `{ v = 1, id, j, t, k, b, a, s, g, code, level, message, closing, failure, server,
@@ -541,7 +559,10 @@ under "Owners and owner switches" below.
     stream rates, batching and caps, the stop rules, live map mode and its lapse), `lune run scripts/test-bundle.luau` (0.5.3: triggers and the id,
     joining, the per-code and per-server limits, the close rule, parallel client logs and their timeout, the left
     players' lines, trimming, the key scrub, retries and the 404 stop, the body against the contract),
-    `lune run scripts/test-devtools-strip.luau` (0.5.6: the devtools folder left off the shared client tree).
+    `lune run scripts/test-devtools-strip.luau` (0.5.6: the devtools folder left off the shared client tree),
+    `lune run scripts/test-remote-exec.luau` (0.6.0, plans/37: every refusal code in order, the key re-read, the Fiu
+    run, the interrupt budget and the deadline, output / returns caps, serialization, the framework env, the scrub;
+    signs with the throwaway test keys through `node`, so it needs node on PATH).
   - `lune run scripts/smoke-kernel.luau` boots the real server kernel with stubbed services (vectors in
     `scripts/smoke-settings.json` and `scripts/smoke-signatures.json`; `--verbose` prints more). Modes: `--fallback`,
     `--dev`, `--vip`, `--bootstrap`, `--bootstrap-only`, `--blind`, `--empty`, `--studio-local` (0.5.4: live reload
