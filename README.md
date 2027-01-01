@@ -8,7 +8,7 @@ payload uploaded by `typetorch deploy`) with LoadAsset, mounts it side by side w
 without a restart; it holds the stable remotes, the `/tt` chat commands, the signed settings and the fleet reports.
 Changing the kernel itself needs a place update and new servers (`typetorch kernel deploy`, or `tt kernel deploy`).
 
-Version 0.5.7, kernel API 1 (`src/shared/Constants.luau`: `KERNEL_VERSION`, `KERNEL_API`).
+Version 0.6.0, kernel API 1 (`src/shared/Constants.luau`: `KERNEL_VERSION`, `KERNEL_API`).
 
 ## Where it fits
 
@@ -42,10 +42,11 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   mounting, swaps with soft + hard stop, automatic rollback, `/tt`), `Api` (the server generation API), `Registry`
   (in-game DataStore / MemoryStore heads), `Settings` (the signed settings), `Signing` (Ed25519 rules), `Access` (dev
   access), `Transport` (stable remotes), `Logs`, `Fleet` (the fleet API sender), `Fallback`, `Health`, `Messaging`,
-  `Budget`, `Errors`, `RemoteDebug`, `LiveDebug`, `Bundle`, `SoftShutdown`, `vendor/` and `Entry` (disabled template, cloned per
-  generation). A place project that maps these files one by one must map `Fleet` (0.3.2), `Fallback` (0.3.6), `Health`
-  (0.3.7) and `Messaging` (0.3.8), `Budget` and `Errors` (0.4.0), `RemoteDebug` (0.5.0), `Bundle` (0.5.3) and
-  `LiveDebug` (0.5.7) and `SoftShutdown` (0.5.14) too; without them the kernel boots without that part and says so.
+  `Budget`, `Errors`, `RemoteDebug`, `RemoteExec`, `LiveDebug`, `Bundle`, `SoftShutdown`, `vendor/` and `Entry` (disabled
+  template, cloned per generation). A place project that maps these files one by one must map `Fleet` (0.3.2), `Fallback`
+  (0.3.6), `Health` (0.3.7) and `Messaging` (0.3.8), `Budget` and `Errors` (0.4.0), `RemoteDebug` (0.5.0), `Bundle`
+  (0.5.3), `LiveDebug` (0.5.7), `SoftShutdown` (0.5.14) and `RemoteExec` (0.6.0) too; without them the kernel boots
+  without that part and says so.
 - `src/shared/` → `ReplicatedStorage.TypeTorchKernelShared`: `Constants`, `ClientApi` (the client generation API),
   `ClientEntry` template.
 - `src/client/` → `ReplicatedFirst.TypeTorchKernelClient`: the holding screen, follows `ActiveGeneration`, swaps client
@@ -54,6 +55,13 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   place.project.json -o build/place.rbxl` builds it locally; `typetorch kernel deploy` builds and publishes it.
 - `src/server/vendor/ed25519/`: Ed25519 verify and SHA-512/SHA-256 from
   [rbx-cryptography](https://github.com/daily3014/rbx-cryptography) 3.1.4 (MIT, daily3014), see its `LICENSE`.
+- `src/server/vendor/fiu/`: the [Fiu](https://github.com/TheGreatSageEqualToHeaven/Fiu) Luau bytecode interpreter (MIT,
+  TheGreatSageEqualToHeaven), `Source.lua` at commit `fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b` as `Fiu.luau`, see its
+  `LICENSE`, with three hardening changes listed in its header (plans/37 v2: the interrupt hook on every taken backward
+  jump, including the loop PREP ops and CMPPROTO; the deserializer refuses counts larger than the bytecode and line info
+  for a function without instructions; BREAK counts as an interrupt and is refused without a debugger). 0.6.0 remote exec (`RemoteExec`, plans/37) runs
+  signed bytecode in it (no `loadstring`); update it only to another pinned commit, re-apply those changes and
+  re-run `scripts/test-remote-exec.luau`.
 - The npm package ships `src`, `scripts/check.luau`, `place.project.json`, `rokit.toml`, `README.md` and `LICENSE`
   (no tests or smoke vectors).
 
@@ -435,6 +443,41 @@ under "Owners and owner switches" below.
     really watched, so a forged wake costs one poll. Another JobId's or a malformed wake is ignored, one per
     `RD_WAKE_GAP` (10) s at most, none without a backend in the settings; it never becomes `status().lastMessage`.
     `status().remoteDebug.wakes` / `wakesIgnored` / `lastWakeAt` count them. Older kernels ignore the message (no branch).
+- Remote exec (0.6.0, plans/37 "Contract v2"; `src/server/RemoteExec.luau` + `src/server/vendor/fiu`, optional): the
+  remote-debug op `exec` runs a Luau snippet on this server, compiled to bytecode by `typetorch exec` on the owner's PC
+  and **signed by a main prod key of the loaded key asset** (PublicKeys minus RevokedKeys; never the baked fallback key,
+  `sigF` is ignored; the backend's admin token alone can't run code). It is as powerful as a prod deploy.
+  - Signed text: `tt1exec2\n<id>\n<JobId>\n<sha256(bytecode)>\n<exp>\nvm\n<timeout>\n<rules>` (`rules` = `dev` |
+    `prod`, the tier the signer meant; v1's `tt1exec` is not accepted). Args: `{ v = 2, id, h, exp, engine = "vm",
+    timeout, rules, bytecode, sig, label? }`.
+  - Off unless the signed settings say `backend.exec = { enabled = true, rules = { "dev" } }` (add `"prod"` for
+    prod-rules servers), read only from a settings copy a main key verified and that still verifies (not one the
+    fallback key alone took before the key asset loaded, nor one flagged unverified after a key change).
+  - Checks in order, each a refusal code: `disabled` (`keys_pending` instead while the key asset hasn't loaded here,
+    since `backend.exec` is read only from a main-key-verified settings copy), `rules`, `bad_request`, `wrong_job`, `rules_mismatch` (the signed
+    rules aren't this server's effective rules), `expired` / `too_far` (exp at most 180 s ahead), `replay` (last 256
+    ids), `hash`, `keys_pending` (the key asset hasn't loaded here yet), `signature` (one key asset re-read), `busy` (one
+    at a time), `rate_limited` (6 a minute). A refusal is the answer `{ ok = false, error = "<code>", signer? }`;
+    `signer` (the verifying key's fingerprint, 8 hex) is there once the signature checked out (`busy`, `rate_limited`).
+  - The run: the vendored Fiu VM (no `loadstring`) on a kernel thread, a fresh environment (`game`, `workspace`, the
+    datatypes, `task`, the standard libraries, captured `print` / `warn`, `inspect`, `players`, `require` of
+    ModuleScript Instances outside the kernel's own containers (no asset ids), and the running framework's `TypeTorch` /
+    `modules` through `api:onRemoteDebug` op `exec.env`), at most 5,000,000 interrupts (loops, calls and every taken
+    backward jump) and `timeout` s (1-30, default 10). The VM is closed after EVERY run, before the returns are read:
+    nothing the snippet left behind (a connection, a spawned thread, a metamethod) runs VM code afterwards.
+  - Answer: `{ ok, returns, output, error?, traceback?, ms, interrupts, engine, signer, rules, truncated?, notes? }`,
+    capped and scrubbed like every remote-debug answer. `print` / `warn` lines are scrubbed of the settings' secrets
+    BEFORE they go to the server log as `[exec <id8>] ...`; one `[TypeTorch] exec <id8> (<label>) by <who>, signed by
+    <fingerprint> (<rules> rules): ok in <ms> ms` line per request (the unsigned label without control characters).
+  - `status().remoteDebug.exec` = `{ enabled, rules, engines, runs, running, keysPending?, refused, last? = { id8, ok,
+    ms, at, signer, rules } }`. Heartbeats carry `rules` (this server's effective rules, so the CLI signs the right
+    tier) and `xr` (exec runs on this server, omitted while 0; a server with `xr` > 0 is "exec'd": treat it as untrusted
+    until it closes). `x` stays the A/B experiment flag.
+  - Tampering: the kernel captures what exec calls (the Signing functions, Fiu's entry points, the scrubber,
+    `RemoteExec.execute` / `.info`) before any payload runs, then `RemoteExec.lock()` freezes the module: a later
+    `configure`, `_reset` (test-only) or field replacement errors. Fiu is required at boot for this (every server). Honest limit: a signed snippet is full trust on the server; these stop accidents and casual
+    tampering, not a determined signer. Protection against a rogue agent on the owner's PC is detection (the backend's
+    audit and alert on every exec), as for deploys.
 - Debug bundles (0.5.3; `src/server/Bundle.luau`, optional): when this server fails, or shuts down after a failure, it
   posts what happened to `POST <url>/v1/fleet/bundle` (the same backend and key as the fleet API) by itself, so the
   owner can see it without watching: `{ v = 1, id, j, t, k, b, a, s, g, code, level, message, closing, failure, server,
@@ -541,7 +584,12 @@ under "Owners and owner switches" below.
     stream rates, batching and caps, the stop rules, live map mode and its lapse), `lune run scripts/test-bundle.luau` (0.5.3: triggers and the id,
     joining, the per-code and per-server limits, the close rule, parallel client logs and their timeout, the left
     players' lines, trimming, the key scrub, retries and the 404 stop, the body against the contract),
-    `lune run scripts/test-devtools-strip.luau` (0.5.6: the devtools folder left off the shared client tree).
+    `lune run scripts/test-devtools-strip.luau` (0.5.6: the devtools folder left off the shared client tree),
+    `lune run scripts/test-remote-exec.luau` (0.6.0, plans/37 v2: the v2 cross-check vector, every refusal code in
+    order, main key only / keys_pending / sigF ignored, the signer, the key re-read, the Fiu run, the interrupt budget,
+    backward-jump interrupts and deserializer caps, the deadline, the VM closed after every run, require limits, output
+    / returns caps, serialization, the framework env, the scrub in the answer and the server log, the label, xr, the
+    configure lock; signs with the throwaway test keys through `node`, so it needs node on PATH).
   - `lune run scripts/smoke-kernel.luau` boots the real server kernel with stubbed services (vectors in
     `scripts/smoke-settings.json` and `scripts/smoke-signatures.json`; `--verbose` prints more). Modes: `--fallback`,
     `--dev`, `--vip`, `--bootstrap`, `--bootstrap-only`, `--blind`, `--empty`, `--studio-local` (0.5.4: live reload

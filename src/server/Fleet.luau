@@ -7,7 +7,8 @@
 --
 -- Requests (HttpService:RequestAsync, POST, JSON, `Authorization: Bearer <token>`); contract in plans/01 "Fleet API":
 --   /v1/fleet/heartbeat  the fleet status { t, b, c?, a?, n, m, s, u, p, pv, x?, xh?, xd?, cv?, v, q, g, h, e?, sv = 2 } plus j = JobId
---                        and region? (0.5.8, game.ServerRegion)
+--                        and region? (0.5.8, game.ServerRegion); 0.6.0 (plans/37 v2, from the kernel's heartbeatExtra):
+--                        rules (the effective rules, "dev" | "prod") and xr? (remote exec runs here, omitted while 0)
 --                        (never `k`, the reserved access code), every FLEET_HEARTBEAT_SECONDS and right after a change
 --   /v1/fleet/report     each deploy report { s, b, a, j, r, e?, d?, t, g, k, p }, at once
 --   /v1/fleet/alert      { level = "critical" | "warning", code, message (<= 300 bytes), j, b, a, s, t, g, k }, at once

@@ -7,7 +7,7 @@ return {
 	-- The single version source: package.json "version" must match (typetorch kernel deploy checks). The build (git
 	-- commit) and content hash are stamped by kernel deploy as attributes on ServerScriptService.TypeTorchKernel
 	-- (KernelCommit, KernelHash); see status().kernelBuild.
-	KERNEL_VERSION = "0.5.15",
+	KERNEL_VERSION = "0.6.0",
 
 	-- The kernel's DataStore: durable heads, deployments, private records, events, and (0.3.8) the signed settings.
 	DATASTORE = "TypeTorch",
@@ -372,7 +372,9 @@ return {
 	-- RD_WAKE_GAP s is acted on.
 	RD_WAKE_GAP = 10,
 	-- The read-only ops (v1): the kernel's own, and the ones the running generation answers through api:onRemoteDebug.
-	RD_KERNEL_OPS = { "status", "builds", "budget", "logs", "players", "player.logs", "errors" },
+	-- 0.6.0 (plans/37 v2): `exec` runs a SIGNED Luau snippet (RemoteExec.luau); not read-only, but only for a request
+	-- signed by a main prod key of the loaded key asset and only where the signed settings' backend.exec allows it.
+	RD_KERNEL_OPS = { "status", "builds", "budget", "logs", "players", "player.logs", "errors", "exec" },
 	RD_FRAMEWORK_OPS = { "modules", "state", "assets", "network", "dex.children", "dex.props" },
 	-- server -> client, tagged "*": { id, since } asks this client for its log ring; client -> server, tagged "*":
 	-- { id, logs } (the asked player only, once, within RD_CLIENT_LOGS_TIMEOUT s; at most RD_CLIENT_LOGS_MAX entries
@@ -400,6 +402,33 @@ return {
 	LD_COLUMNS_DEADLINE = 0.25,
 	LD_STREAM_DEADLINE = 0.1,
 	RD_GAME_ARGS_MAX = 2048,
+
+	-- 0.6.0 REMOTE EXEC (plans/37 "Contract v2"; src/server/RemoteExec.luau, op `exec`). A request is signed text
+	-- "tt1exec2\n<id>\n<j>\n<h>\n<exp>\n<engine>\n<timeout>\n<rules>" (Signing.execCanonical), by a main key of the
+	-- loaded key asset only; the kernel refuses it unless the signed settings' backend.exec.enabled is true, this
+	-- server's rules are in backend.exec.rules (default EXEC_DEFAULT_RULES) and equal the signed rules. exp may be at most EXEC_EXP_SKEW s in the past and EXEC_EXP_AHEAD s ahead; the last
+	-- EXEC_REPLAY_IDS ids are refused again; one run at a time, EXEC_PER_MINUTE a minute. Bytecode at most
+	-- EXEC_BYTECODE_MAX bytes, run by the vendored Fiu VM with an interrupt budget (EXEC_INTERRUPTS, the wall clock
+	-- checked every EXEC_CLOCK_EVERY interrupts) and a deadline of `timeout` s (EXEC_TIMEOUT_DEFAULT, at most
+	-- EXEC_TIMEOUT_MAX). The answer: output at most EXEC_OUTPUT_LINES lines / EXEC_OUTPUT_BYTES, returns at most
+	-- EXEC_RETURNS_BYTES (plain values EXEC_PLAIN_DEPTH deep, EXEC_PLAIN_KEYS keys a table), the whole answer at most
+	-- EXEC_RESULT_MAX bytes of JSON.
+	EXEC_DEFAULT_RULES = { "dev" },
+	EXEC_EXP_SKEW = 30,
+	EXEC_EXP_AHEAD = 180, -- v2 (was 600)
+	EXEC_REPLAY_IDS = 256,
+	EXEC_PER_MINUTE = 6,
+	EXEC_BYTECODE_MAX = 65536,
+	EXEC_INTERRUPTS = 5000000,
+	EXEC_CLOCK_EVERY = 1000,
+	EXEC_TIMEOUT_DEFAULT = 10,
+	EXEC_TIMEOUT_MAX = 30,
+	EXEC_OUTPUT_LINES = 2000,
+	EXEC_OUTPUT_BYTES = 131072,
+	EXEC_RETURNS_BYTES = 98304,
+	EXEC_PLAIN_DEPTH = 6,
+	EXEC_PLAIN_KEYS = 2000,
+	EXEC_RESULT_MAX = 262144,
 	-- Streams, while the remote debug poll runs: the built-in `positions` at LD_POSITIONS_HZ, the game's at their rate,
 	-- posted to LD_STREAMS_PATH every LD_POST_SECONDS; a value at most LD_VALUE_MAX bytes of JSON (else dropped), a body
 	-- at most LD_BODY_MAX (the oldest frames go). LD_FAILURES_MAX failed posts in a row end it; a 401/403/404 holds

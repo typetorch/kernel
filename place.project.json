@@ -57,6 +57,7 @@
 				"Budget": { "$path": "src/server/Budget.luau" },
 				"Errors": { "$path": "src/server/Errors.luau" },
 				"RemoteDebug": { "$path": "src/server/RemoteDebug.luau" },
+				"RemoteExec": { "$path": "src/server/RemoteExec.luau" },
 				"LiveDebug": { "$path": "src/server/LiveDebug.luau" },
 				"Bundle": { "$path": "src/server/Bundle.luau" },
 				"Twin": { "$path": "src/server/Twin.luau" },

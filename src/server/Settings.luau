@@ -7,6 +7,9 @@
 --     fleet? = { url, token }, analytics? = { ...sink settings }, game? = { [key] = JSON },
 --     backend? = { url, key, analytics? = { flushSeconds, recordShare } } (0.4.0, plans/21: one backend, one key; it
 --     replaces fleet and analytics, which the CLI keeps writing for one release so 0.3.x kernels keep working) }
+--   0.6.0 (plans/37): backend.exec? = { enabled: boolean, rules?: ("dev" | "prod")[] } turns remote exec on (default off;
+--   rules default { "dev" }); parsed by RemoteExec.parseConfig, which ignores anything else in it (`typetorch exec
+--   enable [--prod]` / `exec disable` write it).
 -- `sig` / `sigF` are the main and fallback prod keys' Ed25519 signatures of
 --   "tt1settings" \n seq \n at \n body
 -- (Signing.settingsCanonical), checked by the same strict rule as signed deploys (Signing.verify). The body is signed as
@@ -421,6 +424,13 @@ function Settings.field(name: string): (boolean, any)
 		return info.state == "missing" or info.dropped == true, nil
 	end
 	return true, good.body[name]
+end
+
+-- 0.6.0 (plans/37 v2, remote exec): whether the copy held was verified by a MAIN key of the loaded key asset and still
+-- verifies (not taken by the fallback key alone, not flagged unverified after a key change). Remote exec reads
+-- backend.exec only from such a copy, the same rule as its snippets' signatures.
+function Settings.mainVerified(): boolean
+	return good ~= nil and good.by == "sig" and not good.unverified
 end
 
 -- status().settings: { state, seq?, at?, age?, verifiedBy?, fields, reads, error?, errorAt?, refused? }. Never a value.
