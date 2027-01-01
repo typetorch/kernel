@@ -38,9 +38,11 @@
 -- kernel can't check what a game's handler does. While a session polls, LiveDebug.luau samples and posts the streams
 -- (deps.onSession tells it when a session starts and stops).
 --
--- 0.6.0 (plans/37, remote exec): the kernel op `exec` (RemoteExec.luau) runs a Luau snippet SIGNED by a trusted prod key
--- (checked there, with the settings' backend.exec switch), within its own deadline (up to EXEC_TIMEOUT_MAX s: runAll
--- waits that long for it) and answer cap (EXEC_RESULT_MAX); RemoteExec writes its own log line.
+-- 0.6.0 (plans/37 "Contract v2", remote exec): the kernel op `exec` (RemoteExec.luau) runs a Luau snippet SIGNED by a
+-- main prod key of the loaded key asset (checked there, with the settings' backend.exec switch), within its own deadline
+-- (up to EXEC_TIMEOUT_MAX s: runAll waits that long for it) and answer cap (EXEC_RESULT_MAX); RemoteExec writes its own
+-- log line (its print / warn lines scrubbed first, RemoteDebug.scrubber). An exec refusal is answered { ok = false,
+-- error = "<code>", signer? } (signer: the verifying key's fingerprint, once the signature checked out).
 
 local Constants = require(game:GetService("ReplicatedStorage"):WaitForChild("TypeTorchKernelShared"):WaitForChild("Constants"))
 
@@ -203,6 +205,9 @@ function RemoteDebug.scrub(text: string, secrets: { string }): (string, number)
 	return text, count
 end
 
+-- 0.6.0: captured for RemoteDebug.scrubber (a payload can replace module fields, not this local).
+local scrubLocal = RemoteDebug.scrub
+
 local function currentSecrets(): { string }
 	local ok, list = pcall(deps.secrets)
 	local secrets = if ok and typeof(list) == "table" then list else {}
@@ -215,6 +220,15 @@ local function currentSecrets(): { string }
 		return #a > #b
 	end)
 	return secrets
+end
+
+-- 0.6.0 (plans/37 v2): a scrubber with a snapshot of the current secrets (the same list as every answer's scrub), for
+-- text that goes to the server log before any answer (RemoteExec's [exec <id8>] lines).
+function RemoteDebug.scrubber(): (string) -> string
+	local secrets = currentSecrets()
+	return function(text: string): string
+		return (scrubLocal(text, secrets))
+	end
 end
 
 -- Client logs (kernel channel __tt/rdlogs) ---------------------------------------------------------------------------
@@ -473,6 +487,13 @@ function RemoteDebug.run(command: any)
 	local ms = math.floor((deps.clock() - started) * 1000 + 0.5)
 	local secrets = currentSecrets()
 	if not ok then
+		-- 0.6.0 (plans/37 v2): an exec refusal is { code, signer? }: the bare code, plus the verifying key's fingerprint
+		-- once the signature checked out (busy, rate_limited), for the backend's audit.
+		if op == "exec" and typeof(result) == "table" and typeof(result.code) == "string" and string.match(result.code, "^[a-z_]+$") then
+			stats.refused += 1
+			local signer = if typeof(result.signer) == "string" and string.match(result.signer, "^[0-9a-f?]+$") then result.signer else nil
+			return { id = id, ok = false, error = result.code, signer = signer, ms = ms }
+		end
 		stats.failed += 1
 		local text = RemoteDebug.scrub(clean(result, 300), secrets)
 		return { id = id, ok = false, error = text, ms = ms }

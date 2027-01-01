@@ -1,15 +1,20 @@
 --!nonstrict
--- RemoteExec.luau under Lune (`lune run scripts/test-remote-exec.luau` from kernel/), 0.6.0 (plans/37 "Contract v1").
+-- RemoteExec.luau under Lune (`lune run scripts/test-remote-exec.luau` from kernel/), 0.6.0 (plans/37 "Contract v2").
 -- Requests are built like the CLI builds them: Lune's luau.compile(src, { optimizationLevel = 1, debugLevel = 1 }),
--- SHA-256 of the bytecode, the signed text "tt1exec\n<id>\n<j>\n<h>\n<exp>\n<engine>\n<timeout>" signed with node:crypto
--- (Ed25519, the throwaway test keys of scripts/test-signing.luau; needs `node` on PATH). Every exec goes through
--- RemoteDebug.run (op `exec`), so the answer is the real one: owners only, scrubbed, size-capped.
--- Checks: every refusal code in the contract's order (disabled, rules, bad_request, wrong_job, expired, too_far, replay,
--- hash, signature, busy, rate_limited), the key-asset re-read retry, a signed run (prints, returns, nil returns, notes),
--- the interrupt budget stopping `while true do end`, the wall-clock check inside a tight loop, the deadline with a
--- yielding snippet, output and returns caps (truncated), Instance / cycle / function / datatype serialization, errors
--- with a traceback, the framework env (TypeTorch / modules through op "exec.env"), players, inspect, the scrub of a
--- secret the snippet prints, the log lines, status info and runAll waiting for an exec past RD_OP_TIMEOUT.
+-- SHA-256 of the bytecode, the signed text "tt1exec2\n<id>\n<j>\n<h>\n<exp>\n<engine>\n<timeout>\n<rules>" signed with
+-- node:crypto (Ed25519, the throwaway test keys of scripts/test-signing.luau; needs `node` on PATH), args { v = 2, ...,
+-- rules }. Every exec goes through RemoteDebug.run (op `exec`), so the answer is the real one: owners only, scrubbed,
+-- size-capped.
+-- Checks: every refusal code in the contract's order (disabled, rules, bad_request, wrong_job, rules_mismatch, expired,
+-- too_far, replay, hash, keys_pending, signature, busy, rate_limited), main key only (no fallback key, sigF ignored,
+-- keys_pending before the key asset loaded), the key-asset re-read retry, the signer fingerprint (result, refusals after
+-- the signature, status, log), a signed run (prints, returns, nil returns, notes), the interrupt budget stopping `while
+-- true do end`, the Fiu backward-jump interrupts and deserializer caps, the VM closed after every run (no closure,
+-- thread or metamethod runs afterwards), the wall-clock check inside a tight loop, the deadline with a yielding snippet,
+-- output and returns caps (truncated), Instance / cycle / function / datatype serialization, errors with a traceback,
+-- the framework env (TypeTorch / modules through op "exec.env"), players, inspect, require limits, the scrub of a secret
+-- the snippet prints (in the answer AND in the server log), the label's control characters, the log lines, status info,
+-- the heartbeat's xr, runAll waiting for an exec past RD_OP_TIMEOUT, and the configure lock / test-only _reset.
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
@@ -178,9 +183,37 @@ local function encode(value)
 	return serde.encode("json", value)
 end
 
+-- A fake kernel tree for the require limits: TypeTorchKernel.Secret (by name) and a container passed by reference.
+local kernelRoot = instance("TypeTorchKernel", "Folder")
+local kernelModule = instance("Secret", "ModuleScript", kernelRoot)
+local renamedContainer = instance("Renamed", "Folder")
+function renamedContainer.IsDescendantOf(_, _other)
+	return false
+end
+local containerModule = instance("Inner", "ModuleScript", renamedContainer)
+function containerModule.IsDescendantOf(this, other)
+	return other == renamedContainer and this.Parent == renamedContainer
+end
+local gameModule = instance("Shared", "ModuleScript", instance("ReplicatedStorage", "ReplicatedStorage"))
+function gameModule.IsDescendantOf(_, _other)
+	return false
+end
+local required = {}
+
 RemoteExec.configure({
-	signing = Signing,
+	verifyExec = Signing.verifyExec,
+	refreshKeys = Signing.refresh,
+	keysLoaded = Signing.loaded,
+	base64Decode = Signing.base64Decode,
 	sha256 = SHA256,
+	scrubber = RemoteDebug.scrubber,
+	kernelContainers = function()
+		return { renamedContainer }
+	end,
+	require = function(target)
+		table.insert(required, target)
+		return { fromModule = target.Name }
+	end,
 	fiu = function()
 		return Fiu
 	end,
@@ -280,15 +313,17 @@ local function request(source: string, opts: any?)
 		exp = opts.exp or (UNIX + 120),
 		engine = "vm",
 		timeout = opts.timeout or 10,
+		rules = opts.rules or serverRules or "dev",
 	}
-	local canonical = `tt1exec\n{fields.id}\n{fields.j}\n{fields.h}\n{fields.exp}\n{fields.engine}\n{fields.timeout}`
+	local canonical = `tt1exec2\n{fields.id}\n{fields.j}\n{fields.h}\n{fields.exp}\n{fields.engine}\n{fields.timeout}\n{fields.rules}`
 	local args = {
-		v = 1,
+		v = 2,
 		id = fields.id,
 		h = fields.h,
 		exp = fields.exp,
 		engine = "vm",
 		timeout = fields.timeout,
+		rules = fields.rules,
 		bytecode = base64(bytecode),
 		sig = sign(opts.seed or MAIN_SEED, canonical),
 		label = opts.label,
@@ -314,24 +349,72 @@ local function decoded(answer)
 end
 
 -- 1. The signed text --------------------------------------------------------------------------------------------------
+local MAIN_FP = string.sub((SHA256((Signing.base64Decode(MAIN)))), 1, 8)
 do
 	local _, canonical, fields = request("return 1")
-	check("execCanonical = the CLI's text", Signing.execCanonical(fields) == canonical, Signing.execCanonical(fields))
-	check("execCanonical: timeout 31 is bad", Signing.execCanonical({ id = fields.id, j = JOB, h = fields.h, exp = fields.exp, engine = "vm", timeout = 31 }) == nil)
-	check("execCanonical: engine loadstring is bad", Signing.execCanonical({ id = fields.id, j = JOB, h = fields.h, exp = fields.exp, engine = "loadstring", timeout = 10 }) == nil)
-	check("execCanonical: uppercase hex id is bad", Signing.execCanonical({ id = string.upper(fields.id), j = JOB, h = fields.h, exp = fields.exp, engine = "vm", timeout = 10 }) == nil)
-	check("execCanonical: a JobId with a newline is bad", Signing.execCanonical({ id = fields.id, j = "a\nb", h = fields.h, exp = fields.exp, engine = "vm", timeout = 10 }) == nil)
-	-- A fixed vector (plans/37 "Deviations (runtime)"; node:crypto, the MAIN test seed): the CLI can assert the same bytes.
-	local vector = { id = "0123456789abcdef0123456789abcdef", j = "job-0123456789abcdef", h = "486d9affb60dbb0063b03d8e23a6ccf6364ce203dc3a9f56f20e750eb41ecade", exp = 1800000120, engine = "vm", timeout = 10 }
-	local vectorText = "tt1exec\n0123456789abcdef0123456789abcdef\njob-0123456789abcdef\n486d9affb60dbb0063b03d8e23a6ccf6364ce203dc3a9f56f20e750eb41ecade\n1800000120\nvm\n10"
-	local vectorSig = "64rOX8G/g0yVAOR+Btlv4OKqwnrceCO4ZkddevO0GXK9WVvnKhkqIAs7ZbtG/tG6KLD1ptMqvrKBEXHDtnMnAQ=="
+	check("execCanonical = the CLI's text (tt1exec2, with rules)", Signing.execCanonical(fields) == canonical, Signing.execCanonical(fields))
+	local function with(key, value)
+		local copy = table.clone(fields)
+		copy[key] = value
+		return copy
+	end
+	check("execCanonical: timeout 31 is bad", Signing.execCanonical(with("timeout", 31)) == nil)
+	check("execCanonical: engine loadstring is bad", Signing.execCanonical(with("engine", "loadstring")) == nil)
+	check("execCanonical: uppercase hex id is bad", Signing.execCanonical(with("id", string.upper(fields.id))) == nil)
+	check("execCanonical: a JobId with a newline is bad", Signing.execCanonical(with("j", "a\nb")) == nil)
+	check("execCanonical: rules missing is bad", Signing.execCanonical(with("rules", nil)) == nil)
+	check("execCanonical: rules other than dev / prod is bad", Signing.execCanonical(with("rules", "staging")) == nil)
+	-- The fixed v2 vector (plans/37 "Cross-check vector (v2)"; node:crypto, the MAIN test seed): the CLI asserts the same bytes.
+	local vector = { id = "0123456789abcdef0123456789abcdef", j = "job-0123456789abcdef", h = "486d9affb60dbb0063b03d8e23a6ccf6364ce203dc3a9f56f20e750eb41ecade", exp = 1800000120, engine = "vm", timeout = 10, rules = "prod" }
+	local vectorText = "tt1exec2\n0123456789abcdef0123456789abcdef\njob-0123456789abcdef\n486d9affb60dbb0063b03d8e23a6ccf6364ce203dc3a9f56f20e750eb41ecade\n1800000120\nvm\n10\nprod"
+	local vectorSig = "Z5h05aNp0HL7zAiS7y8ahONIfNWfEGi+wVd6D/Fq8Hl5BNpuqe8PtPArVGQESWNZAea+Yk9qh7OREetBSAilCw=="
 	check("fixed vector: h = sha256(\"return 1\")", SHA256(buffer.fromstring("return 1")) == vector.h)
 	check("fixed vector: the signed text", Signing.execCanonical(vector) == vectorText)
-	check("fixed vector: the MAIN signature verifies", (Signing.verifyExec(vector, vectorSig, nil)))
-	vector.timeout = 11
-	check("fixed vector: another timeout fails", not (Signing.verifyExec(vector, vectorSig, nil)))
+	check("fixed vector: node:crypto signs the same", sign(MAIN_SEED, vectorText) == vectorSig)
+	local ok, _, signer = Signing.verifyExec(vector, vectorSig)
+	check("fixed vector: the MAIN signature verifies, signer = MAIN's fingerprint", ok == true and signer == MAIN_FP and MAIN_FP == "dfe5449d", `{tostring(ok)} {tostring(signer)} {MAIN_FP}`)
+	vector.rules = "dev"
+	check("fixed vector: the same signature with rules dev fails", not (Signing.verifyExec(vector, vectorSig)))
+	vector.rules, vector.timeout = "prod", 11
+	check("fixed vector: another timeout fails", not (Signing.verifyExec(vector, vectorSig)))
+	local v1Sig = "64rOX8G/g0yVAOR+Btlv4OKqwnrceCO4ZkddevO0GXK9WVvnKhkqIAs7ZbtG/tG6KLD1ptMqvrKBEXHDtnMnAQ=="
+	vector.timeout = 10
+	check("fixed vector: the v1 signature (tt1exec, no rules) is not accepted", not (Signing.verifyExec(vector, v1Sig)))
 	local args = request("return 1")
-	check("verifyExec: a MAIN signature verifies", (Signing.verifyExec({ id = args.id, j = JOB, h = args.h, exp = args.exp, engine = "vm", timeout = 10 }, args.sig, nil)))
+	check("verifyExec: a MAIN signature verifies", (Signing.verifyExec(fields, sign(MAIN_SEED, canonical))))
+	check("verifyExec: no sigF parameter, a fallback-key signature never counts", (function()
+		local fallbackSeedHex = SHA256(buffer.fromstring("TypeTorch test vector: fallback key (public, never use)"))
+		local fallbackSeed = base64((string.gsub(fallbackSeedHex, "%x%x", function(pair)
+			return string.char(tonumber(pair, 16))
+		end)))
+		local _, text, f = request("return 1", { seed = fallbackSeed })
+		local fb = sign(fallbackSeed, text)
+		return not Signing.verifyExec(f, fb) and not Signing.verifyExec(f, args.sig, fb)
+	end)())
+	-- A fresh Signing (key asset not loaded, fallback key baked, a valid fallback signature): still keys_pending.
+	local Fresh = luau.load(fs.readFile("src/server/Signing.luau"), { debugName = "Signing.luau", environment = setmetatable({
+		require = function(path)
+			return require(string.gsub(path, "^%./", "../src/server/"))
+		end,
+	}, { __index = getfenv(0) }) })()
+	Fresh.configure({ warn = function() end, print = function() end })
+	Fresh.init({ GetAttribute = function(_, name)
+		return ({ FallbackPublicKey = FALLBACK })[name]
+	end })
+	local okFresh, whyFresh = Fresh.verifyExec(fields, args.sig)
+	check("verifyExec: before the key asset loads -> keys_pending (never the fallback key)", okFresh == false and whyFresh == "keys_pending" and not Fresh.loaded(), whyFresh)
+	-- Replacing module fields after load doesn't change what verifyExec accepts (it calls locals only).
+	local savedCanonical, savedVerify = Signing.execCanonical, Signing.verify
+	Signing.execCanonical = function()
+		return "anything"
+	end
+	Signing.verify = function()
+		return true, nil, "sig"
+	end
+	local bogus = table.clone(fields)
+	bogus.timeout = 29
+	check("verifyExec: replaced Signing fields don't widen it", not Signing.verifyExec(bogus, args.sig))
+	Signing.execCanonical, Signing.verify = savedCanonical, savedVerify
 end
 
 -- 2. Refusals, in the contract's order ------------------------------------------------------------------------------
@@ -373,7 +456,10 @@ do
 		check(`bad_request: {name}`, refusedWith(result, "bad_request"), result and result.error)
 	end
 	bad("no v", { v = "<nil>" })
-	bad("v = 2", { v = 2 })
+	bad("v = 1 (v1 args)", { v = 1 })
+	bad("v = 3", { v = 3 })
+	bad("no rules", { rules = "<nil>" })
+	bad("rules staging", { rules = "staging" })
 	bad("short id", { id = "abc" })
 	bad("uppercase id", { id = string.upper(hex32()) .. "" })
 	bad("bad h", { h = "zz" })
@@ -382,7 +468,8 @@ do
 	bad("timeout 31", { timeout = 31 })
 	bad("timeout 1.5", { timeout = 1.5 })
 	bad("exp not a number", { exp = "soon" })
-	bad("no signatures", { sig = "<nil>" })
+	bad("no sig", { sig = "<nil>" })
+	bad("sigF only (exec takes the main key only)", { sig = "<nil>", sigF = "AAAA" })
 	bad("sig not a string", { sig = 5 })
 	bad("bytecode not base64", { bytecode = "%%%%" })
 	bad("bytecode missing", { bytecode = "<nil>" })
@@ -394,12 +481,28 @@ do
 	local result = exec(req("return 1", { j = "another-job" }))
 	check("wrong_job: args.j names another server", refusedWith(result, "wrong_job"), result and result.error)
 
+	-- rules_mismatch: the signed tier must be this server's effective rules (checked before the signature).
+	execConfig = { enabled = true, rules = { "dev", "prod" } }
+	result = exec(req("return 1", { rules = "prod" }))
+	check("rules_mismatch: a prod-signed request on a dev server", refusedWith(result, "rules_mismatch"), result and result.error)
+	serverRules = "prod"
+	result = exec(req("return 1", { rules = "dev" }))
+	check("rules_mismatch: a dev-signed request on a prod server", refusedWith(result, "rules_mismatch"), result and result.error)
+	local relabel = request("return 1", { rules = "dev" })
+	relabel.rules = "prod" -- the args say prod, the signature says dev
+	result = exec(relabel)
+	check("signature: args.rules changed after signing (passes the tier check, fails the signature)", refusedWith(result, "signature"), result and result.error)
+	serverRules = "dev"
+	execConfig = { enabled = true, rules = { "dev" } }
+
 	result = exec(req("return 1", { exp = UNIX - 31 }))
 	check("expired: exp more than 30 s ago", refusedWith(result, "expired"), result and result.error)
 	result = exec(req("return 1", { exp = UNIX - 29, id = nil }))
 	check("expired: 29 s late is still fine (clock skew)", result ~= nil and result.ok == true, result and result.error)
-	result = exec(req("return 1", { exp = UNIX + 601 }))
-	check("too_far: exp over 600 s ahead", refusedWith(result, "too_far"), result and result.error)
+	result = exec(req("return 1", { exp = UNIX + 181 }))
+	check("too_far: exp over 180 s ahead (v2)", refusedWith(result, "too_far"), result and result.error)
+	result = exec(req("return 1", { exp = UNIX + 180 }))
+	check("too_far: exp 180 s ahead is fine", result ~= nil and result.ok == true, result and result.error)
 
 	local once = request("return 1")
 	local first = exec(once)
@@ -420,9 +523,12 @@ do
 	local fallbackSeed = base64((string.gsub(fallbackSeedHex, "%x%x", function(pair)
 		return string.char(tonumber(pair, 16))
 	end)))
-	local onlyF = request("return 1", { seed = fallbackSeed })
-	onlyF.sigF, onlyF.sig = onlyF.sig, nil
-	check("signature: sigF alone once the key asset loaded (strict rule)", refusedWith(exec(onlyF), "signature"))
+	local byFallback = request("return 1", { seed = fallbackSeed })
+	check("signature: a fallback-key signature in sig (main key only)", refusedWith(exec(byFallback), "signature"))
+	local withF = request("return 1")
+	withF.sigF = byFallback.sig
+	local withFAnswer = exec(withF)
+	check("sigF: a request that also carries a sigF runs (sigF ignored)", withFAnswer ~= nil and withFAnswer.ok == true, withFAnswer and withFAnswer.error)
 	local wrongKey = request("return 1", { seed = base64(string.rep("k", 32)) })
 	check("signature: an untrusted key", refusedWith(exec(wrongKey), "signature"))
 	local garbage = request("return 1")
@@ -438,6 +544,16 @@ do
 		return again ~= nil and again.ok == true
 	end)())
 
+	-- keys_pending: the key asset hasn't loaded on this server (RemoteExec asks keysLoaded before any signature check).
+	RemoteExec.configure({ keysLoaded = function()
+		return false
+	end })
+	result = exec(req("return 1"))
+	check("keys_pending: no key asset loaded yet -> refused before the signature", refusedWith(result, "keys_pending") and result.signer == nil, result and result.error)
+	check("status: keysPending while the key asset hasn't loaded", RemoteExec.info().keysPending == true)
+	RemoteExec.configure({ keysLoaded = Signing.loaded })
+	check("status: no keysPending once it loaded", RemoteExec.info().keysPending == nil)
+
 	-- The key asset re-read: a request signed with a key the asset lists only after a rotation.
 	assetKeys = ROTATED
 	signingClock += 1000
@@ -449,14 +565,17 @@ do
 	result = exec(req("return 1"))
 	check("signature: one key asset re-read after a failure, then accepted", result ~= nil and result.ok == true and keyReads == readsBefore + 1, result and result.error)
 
-	-- busy: one exec at a time.
+	-- busy: one exec at a time (a fresh minute first: the runs above count toward the rate limit).
+	offset += 61
 	local slowArgs = request("task.wait(0.4) return 'slow'")
 	local slowAnswer = nil
 	task.spawn(function()
 		slowAnswer = exec(slowArgs)
 	end)
 	task.wait(0.05)
-	check("busy: a second exec while one runs", refusedWith(exec(req("return 1")), "busy"))
+	local busyAnswer = exec(req("return 1"))
+	check("busy: a second exec while one runs", refusedWith(busyAnswer, "busy"))
+	check("busy: the refusal names the signer (the signature checked out)", busyAnswer and busyAnswer.signer == MAIN_FP, busyAnswer and busyAnswer.signer)
 	check("status: running while an exec runs", RemoteExec.info().running == true)
 	task.wait(0.6)
 	local slow = decoded(slowAnswer)
@@ -472,7 +591,8 @@ do
 		end
 	end
 	check("rate: 6 runs a minute pass", okCount == 6, okCount)
-	check("rate_limited: the 7th in the same minute", refusedWith(exec(req("return 1")), "rate_limited"))
+	local limitedAnswer = exec(req("return 1"))
+	check("rate_limited: the 7th in the same minute", refusedWith(limitedAnswer, "rate_limited") and limitedAnswer.signer == MAIN_FP)
 	offset += 61
 	check("rate: a minute later it runs again", (exec(req("return 1")) or {}).ok == true)
 
@@ -481,8 +601,9 @@ do
 	check("owners_only: a Roblox non-owner", refusedWith(result, "owners_only"), result and result.error)
 
 	local info = RemoteExec.info()
-	check("status: refusals counted by code", info.refused.disabled == 3 and info.refused.rules == 4 and info.refused.bad_request == 18 and info.refused.wrong_job == 1 and info.refused.expired == 1 and info.refused.too_far == 1 and info.refused.replay == 1 and info.refused.hash == 1 and info.refused.busy == 1 and info.refused.rate_limited == 1, serde.encode("json", info.refused))
-	check("status: signature refusals counted", info.refused.signature == 7, info.refused.signature)
+	check("status: refusals counted by code", info.refused.disabled == 3 and info.refused.rules == 4 and info.refused.bad_request == 22 and info.refused.wrong_job == 1 and info.refused.rules_mismatch == 2 and info.refused.expired == 1 and info.refused.too_far == 1 and info.refused.replay == 1 and info.refused.hash == 1 and info.refused.keys_pending == 1 and info.refused.busy == 1 and info.refused.rate_limited == 1, serde.encode("json", info.refused))
+	check("status: signature refusals counted", info.refused.signature == 8, info.refused.signature)
+	check("refusals: an unsigned refusal names no signer", refusedWith(result, "owners_only") and result.signer == nil)
 	local refusedLine = false
 	for _, line in lines do
 		if string.find(line, "exec ", 1, true) and string.find(line, "refused (replay)", 1, true) then
@@ -533,7 +654,8 @@ do
 		end
 	end
 	check("log: print / warn go to the server log as [exec <id8>]", logged == 2)
-	check("log: one summary line per exec, with the label", summary ~= nil and string.find(summary, "(probe.luau) by the admin token: ok in", 1, true) ~= nil, summary)
+	check("log: one summary line per exec, with the label, the signer and the rules", summary ~= nil and string.find(summary, `(probe.luau) by the admin token, signed by {MAIN_FP} (dev rules): ok in`, 1, true) ~= nil, summary)
+	check("result: signer = the verifying key's fingerprint, rules = this server's", result and result.signer == MAIN_FP and result.rules == "dev", result and result.signer)
 	local rdLine = false
 	for _, line in lines do
 		if string.find(line, "remote debug: exec", 1, true) then
@@ -662,6 +784,131 @@ do
 	check("bad bytecode: ok = false with a reason", bogusResult and bogusResult.ok == false and string.find(bogusResult.error, "bad bytecode", 1, true) ~= nil, bogusAnswer and (bogusAnswer.error or bogusAnswer.json))
 end
 
+-- 3b. Contract v2 hardening ---------------------------------------------------------------------------------------------
+do
+	-- The server log gets scrubbed text only (the answer is scrubbed by RemoteDebug anyway).
+	table.clear(lines)
+	local _, answer = run(`print("log {SECRET}") warn("{string.sub(SECRET, 1, 24)} tail")`)
+	local leaked, redactedLines = false, 0
+	for _, line in lines do
+		if string.find(line, string.sub(SECRET, 1, 12), 1, true) then
+			leaked = true
+		end
+		if string.sub(line, 1, 6) == "[exec " and string.find(line, "<redacted>", 1, true) then
+			redactedLines += 1
+		end
+	end
+	check("scrub: print / warn lines are scrubbed BEFORE the server log", answer and answer.ok and not leaked and redactedLines == 2, table.concat(lines, " | "))
+
+	-- The unsigned label: control characters stripped in the log line.
+	table.clear(lines)
+	run("return 1", { label = "probe\n\27[31mred\tx.luau" })
+	local summary = nil
+	for _, line in lines do
+		if string.find(line, "[TypeTorch] exec ", 1, true) then
+			summary = line
+		end
+	end
+	check("label: control characters stripped", summary ~= nil and string.find(summary, "(probe[31mredx.luau)", 1, true) ~= nil and not string.find(summary, "\27", 1, true), summary)
+
+	-- The VM is closed after every run: what the snippet left behind never runs VM code again.
+	frameworkEnv = { TypeTorch = {}, modules = {} }
+	local result = run([[
+		modules.saved = function() return "alive" end
+		task.spawn(function() task.wait(0.2) modules.late = true end)
+		return modules.saved()
+	]])
+	check("close: the snippet ran (its own call worked during the run)", result and result.ok and result.returns[1] == "alive", result and (result.error or serde.encode("json", result.returns)))
+	local kept = frameworkEnv.modules.saved
+	check("close: a function the snippet left behind returns nothing after the run", typeof(kept) == "function" and select("#", kept()) == 0)
+	task.wait(0.35)
+	check("close: a thread it spawned doesn't run VM code after the run", frameworkEnv.modules.late == nil)
+	local started = os.clock()
+	local _, iterAnswer = run("return setmetatable({}, { __iter = function() while true do end end, __tostring = function() while true do end end })")
+	check("close: a returned value's metamethods can't spin after the run", iterAnswer ~= nil and os.clock() - started < 3, os.clock() - started)
+	frameworkEnv = nil
+
+	-- require: Instances only, never the kernel's own modules.
+	table.clear(required)
+	result = run("return require(123456)")
+	check("require: an asset id is refused", result and result.ok == false and string.find(result.error, "ModuleScript Instances only", 1, true) ~= nil, result and result.error)
+	frameworkEnv = { TypeTorch = {}, modules = { kernel = kernelModule, container = containerModule, game = gameModule } }
+	result = run("return require(modules.kernel)")
+	check("require: a ModuleScript under TypeTorchKernel* is refused", result and result.ok == false and string.find(result.error, "off limits", 1, true) ~= nil, result and result.error)
+	result = run("return require(modules.container)")
+	check("require: a ModuleScript inside a kernel container (by reference) is refused", result and result.ok == false and string.find(result.error, "off limits", 1, true) ~= nil, result and result.error)
+	result = run("return require(modules.game).fromModule")
+	check("require: a game ModuleScript works", result and result.ok and result.returns[1] == "Shared" and #required == 1 and required[1] == gameModule, result and (result.error or serde.encode("json", result.returns)))
+	frameworkEnv = nil
+
+	-- Heartbeat: xr = snippets run here (x stays the experiment flag).
+	local beat = RemoteExec.heartbeat()
+	check("heartbeat: xr = the runs so far", beat ~= nil and beat.xr == RemoteExec.info().runs and beat.xr > 0 and beat.x == nil, beat and beat.xr)
+	check("status: last has the signer and rules", RemoteExec.info().last.signer == MAIN_FP and RemoteExec.info().last.rules == "dev")
+end
+
+-- 3c. Fiu: backward-jump interrupts and deserializer caps ----------------------------------------------------------------
+do
+	-- A loop whose back edge is a JUMP / JUMPIF instead of JUMPBACK (hand-edited signed bytecode could do this): the
+	-- interrupt hook must still run. stepHook is only a safety net so a regression fails instead of hanging.
+	local function loopWith(opcode: number, opname: string, setA: number?)
+		-- `x` (a vararg, so the compiler can't fold it) lives in register 0 and is truthy: the JUMPIF variant jumps back on it.
+		local module = Fiu.luau_deserialize(luau.compile("local x = ... while x do end", { optimizationLevel = 1, debugLevel = 1 }))
+		local patched = 0
+		for _, inst in module.mainProto.code do
+			if inst.opcode == 24 then -- JUMPBACK
+				inst.opcode, inst.opname = opcode, opname
+				if setA then
+					inst.A = setA
+				end
+				patched += 1
+			end
+		end
+		local settings = Fiu.luau_newsettings()
+		local interrupts, steps = 0, 0
+		settings.callHooks.interruptHook = function()
+			interrupts += 1
+			if interrupts > 1000 then
+				error("budget", 0)
+			end
+		end
+		settings.callHooks.stepHook = function()
+			steps += 1
+			if steps > 2000000 then
+				error("no interrupt", 0)
+			end
+		end
+		local fn = Fiu.luau_load(module, {}, settings)
+		local ok, why = pcall(fn, true)
+		return patched, ok, why, interrupts
+	end
+	local patched, ok, why, interrupts = loopWith(23, "JUMP")
+	check("Fiu: a backward JUMP runs the interrupt hook", patched == 1 and not ok and string.find(tostring(why), "budget", 1, true) ~= nil and interrupts > 1000, `{patched} {tostring(why)}`)
+	patched, ok, why = loopWith(25, "JUMPIF", 0)
+	check("Fiu: a backward JUMPIF runs the interrupt hook", patched == 1 and not ok and string.find(tostring(why), "budget", 1, true) ~= nil, `{patched} {tostring(why)}`)
+	patched, ok, why = loopWith(77, "JUMPXEQKNIL")
+	check("Fiu: a backward JUMPXEQKNIL runs the interrupt hook", patched == 1 and not ok and string.find(tostring(why), "budget", 1, true) ~= nil, `{patched} {tostring(why)}`)
+
+	-- Counts larger than the bytecode: refused, not allocated.
+	local function deserialize(bytes)
+		return pcall(Fiu.luau_deserialize, bytes)
+	end
+	local okStrings, whyStrings = deserialize(string.char(6, 1) .. string.char(0xFF, 0xFF, 0xFF, 0xFF, 0x0F))
+	check("Fiu: a string count larger than the bytecode is refused", not okStrings and string.find(tostring(whyStrings), "larger than the bytecode", 1, true) ~= nil, whyStrings)
+	local okProtos, whyProtos = deserialize(string.char(6, 1, 0) .. string.char(0xFF, 0xFF, 0xFF, 0x7F))
+	check("Fiu: a function count larger than the bytecode is refused", not okProtos and string.find(tostring(whyProtos), "larger than the bytecode", 1, true) ~= nil, whyProtos)
+	local good = luau.compile("local t = {1, 2, 3} return #t", { optimizationLevel = 1, debugLevel = 1 })
+	check("Fiu: real bytecode still loads", (deserialize(good)))
+	-- Every truncation of real bytecode fails cleanly (an error, never a hang or a huge allocation).
+	local allFailed = true
+	for cut = 1, #good - 1 do
+		if deserialize(string.sub(good, 1, cut)) then
+			allFailed = false
+		end
+	end
+	check("Fiu: every truncated bytecode is refused", allFailed)
+end
+
 -- 4. runAll waits for an exec past RD_OP_TIMEOUT ------------------------------------------------------------------------
 do
 	offset += 61
@@ -680,6 +927,21 @@ do
 	check("status().remoteDebug.exec: runs and last", info and info.runs > 30 and info.last and #info.last.id8 == 8 and info.last.ok == true and info.last.at == UNIX and typeof(info.last.ms) == "number")
 	check("status().remoteDebug.exec: not running", info and info.running == false)
 	check("parseConfig: rules default, junk dropped", RemoteExec.parseConfig({ enabled = true }).rules[1] == "dev" and #RemoteExec.parseConfig({ enabled = true, rules = { "prod", "nope", "prod" } }).rules == 1)
+end
+
+-- 6. The configure lock (the kernel locks after its live configure) ------------------------------------------------------
+do
+	RemoteExec.lock()
+	local configured = pcall(RemoteExec.configure, { verifyExec = function()
+		return true, nil, "evil"
+	end })
+	check("lock: configure refuses once locked", not configured)
+	check("lock: _reset is test-only (refused once locked)", not pcall(RemoteExec._reset))
+	offset += 61
+	local args = request("return 'still checked'")
+	args.sig = string.rep("A", 86) .. "=="
+	local answer = exec(args)
+	check("lock: the checks are unchanged (a bad signature is still refused)", refusedWith(answer, "signature"), answer and answer.error)
 end
 
 print(`{passed} passed, {failed} failed`)

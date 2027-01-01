@@ -372,8 +372,8 @@ return {
 	-- RD_WAKE_GAP s is acted on.
 	RD_WAKE_GAP = 10,
 	-- The read-only ops (v1): the kernel's own, and the ones the running generation answers through api:onRemoteDebug.
-	-- 0.6.0 (plans/37): `exec` runs a SIGNED Luau snippet (RemoteExec.luau); not read-only, but only for a request
-	-- signed by a trusted prod key and only where the signed settings' backend.exec allows it.
+	-- 0.6.0 (plans/37 v2): `exec` runs a SIGNED Luau snippet (RemoteExec.luau); not read-only, but only for a request
+	-- signed by a main prod key of the loaded key asset and only where the signed settings' backend.exec allows it.
 	RD_KERNEL_OPS = { "status", "builds", "budget", "logs", "players", "player.logs", "errors", "exec" },
 	RD_FRAMEWORK_OPS = { "modules", "state", "assets", "network", "dex.children", "dex.props" },
 	-- server -> client, tagged "*": { id, since } asks this client for its log ring; client -> server, tagged "*":
@@ -403,10 +403,10 @@ return {
 	LD_STREAM_DEADLINE = 0.1,
 	RD_GAME_ARGS_MAX = 2048,
 
-	-- 0.6.0 REMOTE EXEC (plans/37 "Contract v1"; src/server/RemoteExec.luau, op `exec`). A request is signed text
-	-- "tt1exec\n<id>\n<j>\n<h>\n<exp>\n<engine>\n<timeout>" (Signing.execCanonical); the kernel refuses it unless the
-	-- signed settings' backend.exec.enabled is true and this server's rules are in backend.exec.rules (default
-	-- EXEC_DEFAULT_RULES). exp may be at most EXEC_EXP_SKEW s in the past and EXEC_EXP_AHEAD s ahead; the last
+	-- 0.6.0 REMOTE EXEC (plans/37 "Contract v2"; src/server/RemoteExec.luau, op `exec`). A request is signed text
+	-- "tt1exec2\n<id>\n<j>\n<h>\n<exp>\n<engine>\n<timeout>\n<rules>" (Signing.execCanonical), by a main key of the
+	-- loaded key asset only; the kernel refuses it unless the signed settings' backend.exec.enabled is true, this
+	-- server's rules are in backend.exec.rules (default EXEC_DEFAULT_RULES) and equal the signed rules. exp may be at most EXEC_EXP_SKEW s in the past and EXEC_EXP_AHEAD s ahead; the last
 	-- EXEC_REPLAY_IDS ids are refused again; one run at a time, EXEC_PER_MINUTE a minute. Bytecode at most
 	-- EXEC_BYTECODE_MAX bytes, run by the vendored Fiu VM with an interrupt budget (EXEC_INTERRUPTS, the wall clock
 	-- checked every EXEC_CLOCK_EVERY interrupts) and a deadline of `timeout` s (EXEC_TIMEOUT_DEFAULT, at most
@@ -415,7 +415,7 @@ return {
 	-- EXEC_RESULT_MAX bytes of JSON.
 	EXEC_DEFAULT_RULES = { "dev" },
 	EXEC_EXP_SKEW = 30,
-	EXEC_EXP_AHEAD = 600,
+	EXEC_EXP_AHEAD = 180, -- v2 (was 600)
 	EXEC_REPLAY_IDS = 256,
 	EXEC_PER_MINUTE = 6,
 	EXEC_BYTECODE_MAX = 65536,

@@ -1,3 +1,9 @@
+-- // TypeTorch kernel 0.6.0 (plans/37 "Contract v2"): Fiu (MIT, TheGreatSageEqualToHeaven), Source.lua at commit
+-- // fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b, with these changes only (grep "TypeTorch" for each):
+-- //   1. interruptHook also runs on every TAKEN backward jump (JUMP, JUMPIF*, JUMPIFEQ/LE/LT and their NOT forms,
+-- //      JUMPXEQK*, with D < 0), not only JUMPBACK / loops / calls, so no loop shape escapes the interrupt budget;
+-- //   2. luau_deserialize refuses counts and lengths the remaining bytes can't hold ("bad bytecode: ...") instead of
+-- //      allocating tables for them (table.create with an absurd size).
 -- // Environment changes in the VM are not supposed to alter the behaviour of the VM so we localise globals beforehand
 local type = type
 local pcall = pcall
@@ -312,6 +318,16 @@ local function luau_deserialize(bytecode, luau_settings)
 		return result
 	end
 
+	-- TypeTorch: a count or length read from the bytecode, refused when the bytes left can't hold `count` items of at
+	-- least `each` bytes (no table.create / loop sized by an untrusted number).
+	local function readCount(each, what)
+		local count = readVarInt()
+		if count * each > buffer_len(stream) - cursor then
+			error("bad bytecode: " .. what .. " " .. count .. " is larger than the bytecode", 0)
+		end
+		return count
+	end
+
 	local function readVarInt64()
 		local bytes = {}
 		for i = 1, 10 do
@@ -332,7 +348,7 @@ local function luau_deserialize(bytecode, luau_settings)
 	end
 
 	local function readString()
-		local size = readVarInt()
+		local size = readCount(1, "string length") -- TypeTorch
 
 		if size == 0 then
 			return ""
@@ -356,7 +372,7 @@ local function luau_deserialize(bytecode, luau_settings)
 		typesVersion = readByte()
 	end
 
-	local stringCount = readVarInt()
+	local stringCount = readCount(1, "string count") -- TypeTorch
 	local stringList = table_create(stringCount)
 
 	for i = 1, stringCount do
@@ -460,7 +476,7 @@ local function luau_deserialize(bytecode, luau_settings)
 	end
 
 	local function readProto(bytecodeid)
-		local protoSize = if luauVersion >= 12 then readVarInt() else nil
+		local protoSize = if luauVersion >= 12 then readCount(1, "function size") else nil -- TypeTorch
 		local protoStart = cursor
 		local maxstacksize = readByte()
 		local numparams = readByte()
@@ -470,11 +486,11 @@ local function luau_deserialize(bytecode, luau_settings)
 		local flags = 0
 		if luauVersion >= 4 then
 			flags = readByte()
-			local typesize = readVarInt();
+			local typesize = readCount(1, "type info size"); -- TypeTorch
 			cursor = cursor + typesize;
 		end
 
-		local sizecode = readVarInt()
+		local sizecode = readCount(4, "instruction count") -- TypeTorch
 		local codelist = table_create(sizecode)
 
 		local skipnext = false 
@@ -492,7 +508,7 @@ local function luau_deserialize(bytecode, luau_settings)
 			debugcodelist[i] = codelist[i].opcode
 		end 
 
-		local sizek = readVarInt()
+		local sizek = readCount(1, "constant count") -- TypeTorch
 		local klist = table_create(sizek)
 
 		for i = 1, sizek do
@@ -510,7 +526,7 @@ local function luau_deserialize(bytecode, luau_settings)
 			elseif kt == 4 then --// Import
 				k = readWord()
 			elseif kt == 5 then --// Table
-				local dataLength = readVarInt()
+				local dataLength = readCount(1, "table constant size") -- TypeTorch
 				k = table_create(dataLength)
 
 				for i = 1, dataLength do
@@ -527,7 +543,7 @@ local function luau_deserialize(bytecode, luau_settings)
 					k = luau_settings.vectorCtor(x,y,z)
 				end
 			elseif kt == 8 then --// Table with pre-filled constants
-				local count = readVarInt()
+				local count = readCount(5, "table constant size") -- TypeTorch
 				k = table_create(count * 2 + 1)
 				k[1] = -1 --// Pre-filled table marker
 				for j = 1, count do
@@ -543,8 +559,11 @@ local function luau_deserialize(bytecode, luau_settings)
 				k = integer_fromstring((negative and "-" or "") .. digits, 16)
 			elseif kt == 10 then --// Class shape
 				local name = klist[readVarInt() + 1]
-				local propertyCount = readVarInt()
-				local methodCount = readVarInt()
+				local propertyCount = readCount(1, "class property count") -- TypeTorch
+				local methodCount = readCount(1, "class method count") -- TypeTorch
+				if propertyCount + methodCount > buffer_len(stream) - cursor then
+					error("bad bytecode: class member count is larger than the bytecode", 0)
+				end
 				local members = table_create(propertyCount + methodCount)
 				for j = 1, propertyCount + methodCount do
 					members[j] = klist[readVarInt() + 1]
@@ -569,7 +588,7 @@ local function luau_deserialize(bytecode, luau_settings)
 			checkkmode(codelist[i], klist)
 		end
 
-		local sizep = readVarInt()
+		local sizep = readCount(1, "child function count") -- TypeTorch
 		local protolist = table_create(sizep)
 
 		for i = 1, sizep do
@@ -621,21 +640,21 @@ local function luau_deserialize(bytecode, luau_settings)
 
 		-- // debuginfo
 		if readByte() ~= 0 then
-			local sizel = readVarInt()
+			local sizel = readCount(4, "local count") -- TypeTorch
 			for i = 1, sizel do
 				readVarInt()
 				readVarInt()
 				readVarInt()
 				readByte()
 			end
-			local sizeupvalues = readVarInt()
+			local sizeupvalues = readCount(1, "upvalue count") -- TypeTorch
 			for i = 1, sizeupvalues do
 				readVarInt()
 			end
 		end
 
 		if luauVersion >= 11 then
-			local feedbackCount = readVarInt()
+			local feedbackCount = readCount(2, "feedback count") -- TypeTorch
 			for i = 1, feedbackCount do
 				readByte() --// slot type
 				readVarInt() --// instruction offset
@@ -685,7 +704,7 @@ local function luau_deserialize(bytecode, luau_settings)
 		end
 	end
 
-	local protoCount = readVarInt()
+	local protoCount = readCount(1, "function count") -- TypeTorch
 	local protoList = table_create(protoCount)
 
 	for i = 1, protoCount do
@@ -1025,6 +1044,9 @@ local function luau_load(module, env, luau_settings)
 
 					return table_unpack(stack, A, A + nresults - 1)
 				elseif op == 23 then --[[ JUMP ]]
+					if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+						interruptHook(stack, debugging, proto, module, upvals)
+					end
 					pc += inst.D
 				elseif op == 24 then --[[ JUMPBACK ]]
 					if interruptHook then
@@ -1034,26 +1056,41 @@ local function luau_load(module, env, luau_settings)
 					pc += inst.D
 				elseif op == 25 then --[[ JUMPIF ]]
 					if stack[inst.A] then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					end
 				elseif op == 26 then --[[ JUMPIFNOT ]]
 					if not stack[inst.A] then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					end
 				elseif op == 27 then --[[ JUMPIFEQ ]]
 					if stack[inst.A] == stack[inst.aux] then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1
 					end
 				elseif op == 28 then --[[ JUMPIFLE ]]
 					if stack[inst.A] <= stack[inst.aux] then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1
 					end
 				elseif op == 29 then --[[ JUMPIFLT ]]
 					if stack[inst.A] < stack[inst.aux] then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1
@@ -1062,18 +1099,27 @@ local function luau_load(module, env, luau_settings)
 					if stack[inst.A] == stack[inst.aux] then
 						pc += 1
 					else
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					end
 				elseif op == 31 then --[[ JUMPIFNOTLE ]]
 					if stack[inst.A] <= stack[inst.aux] then
 						pc += 1
 					else
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					end
 				elseif op == 32 then --[[ JUMPIFNOTLT ]]
 					if stack[inst.A] < stack[inst.aux] then
 						pc += 1
 					else
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					end
 				elseif op == 33 then --[[ ADD ]]
@@ -1426,6 +1472,9 @@ local function luau_load(module, env, luau_settings)
 					local kn = inst.KN
 
 					if (stack[inst.A] == nil) ~= kn then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1
@@ -1436,6 +1485,9 @@ local function luau_load(module, env, luau_settings)
 					local ra = stack[inst.A]
 
 					if (ttisboolean(ra) and (ra == kv)) ~= kn then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1
@@ -1446,6 +1498,9 @@ local function luau_load(module, env, luau_settings)
 					local ra = stack[inst.A]
 
 					if (ra == kv) ~= kn then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1
@@ -1456,6 +1511,9 @@ local function luau_load(module, env, luau_settings)
 					local ra = stack[inst.A]
 
 					if (ra == kv) ~= kn then
+						if inst.D < 0 and interruptHook then -- TypeTorch: backward jump
+							interruptHook(stack, debugging, proto, module, upvals)
+						end
 						pc += inst.D
 					else
 						pc += 1

@@ -1,33 +1,45 @@
 --!nonstrict
--- TypeTorch kernel 0.6.0: REMOTE EXEC (plans/37, "Contract v1"). The remote-debug op `exec` runs a SIGNED Luau snippet on
--- this server and answers with what it printed, what it returned and how long it took.
+-- TypeTorch kernel 0.6.0: REMOTE EXEC (plans/37, "Contract v2" 2027-01-01, which replaced v1). The remote-debug op `exec`
+-- runs a SIGNED Luau snippet on this server and answers with what it printed, what it returned and how long it took.
 --
 -- The request comes over the remote-debug poll (RemoteDebug.luau: the signed settings' backend, owners only, the
 -- command rate limit, the secret scrub of every answer). On top of that, this module checks, in this order (each
--- refusal is the command answer { ok = false, error = "<code>" }, counted in info().refused[code]):
---   disabled     the signed settings' backend.exec.enabled is not true (the kill switch);
---   rules        this server's rules ("dev" | "prod") are not in backend.exec.rules (default Constants.EXEC_DEFAULT_RULES);
---   bad_request  the args' shape: { v = 1, id (32 lowercase hex), h (64 lowercase hex), exp, engine = "vm", timeout
---                (1-30, default 10), bytecode (base64, at most EXEC_BYTECODE_MAX bytes, a bytecode version Fiu runs),
---                sig / sigF (at least one), label? (at most 80 characters), j? };
---   wrong_job    args.j is there and isn't this server's JobId (the signature binds the JobId anyway: the kernel puts its
---                own JobId in the signed text, so a request signed for another server fails `signature`);
---   expired      now > exp + EXEC_EXP_SKEW;  too_far: exp > now + EXEC_EXP_AHEAD;
---   replay       the id is among the last EXEC_REPLAY_IDS accepted;
---   hash         sha256(bytecode) ~= h;
---   signature    neither sig nor sigF verifies over "tt1exec\n<id>\n<JobId>\n<h>\n<exp>\n<engine>\n<timeout>" with the
---                kernel's trust roots (Signing.verifyExec; after a failure, one Signing.refresh("failure") and a retry,
---                like deploys);
---   busy         an exec runs already (one at a time);
---   rate_limited EXEC_PER_MINUTE runs a minute already.
+-- refusal is the command answer { ok = false, error = "<code>", signer? }, counted in info().refused[code]):
+--   disabled       the signed settings' backend.exec.enabled is not true (the kill switch);
+--   rules          this server's rules ("dev" | "prod") are not in backend.exec.rules (default EXEC_DEFAULT_RULES);
+--   bad_request    the args' shape: { v = 2, id (32 lowercase hex), h (64 lowercase hex), exp, engine = "vm",
+--                  timeout (1-30, default 10), rules ("dev" | "prod"), bytecode (base64, at most EXEC_BYTECODE_MAX
+--                  bytes, a bytecode version Fiu runs), sig (a string), label? (at most 80 characters), j? } (`sigF` is
+--                  ignored: exec takes the main key only);
+--   wrong_job      args.j is there and isn't this server's JobId (the signature binds the JobId anyway: the kernel puts
+--                  its own JobId in the signed text, so a request signed for another server fails `signature`);
+--   rules_mismatch args.rules (signed) isn't this server's effective rules: the signer meant another tier;
+--   expired        now > exp + EXEC_EXP_SKEW;  too_far: exp > now + EXEC_EXP_AHEAD (180 s);
+--   replay         the id is among the last EXEC_REPLAY_IDS accepted;
+--   hash           sha256(bytecode) ~= h;
+--   keys_pending   the key asset hasn't loaded on this server yet (exec never falls back to the baked fallback key);
+--   signature      sig doesn't verify over "tt1exec2\n<id>\n<JobId>\n<h>\n<exp>\n<engine>\n<timeout>\n<rules>" with the
+--                  LOADED key asset's main keys, revocations applied (Signing.verifyExec; after a failure, one
+--                  Signing.refresh("failure") and a retry, like deploys);
+--   busy           an exec runs already (one at a time);
+--   rate_limited   EXEC_PER_MINUTE runs a minute already.
+-- Refusals after the signature verified (busy, rate_limited) carry `signer`, the key's fingerprint (8 hex).
 --
 -- The run: the bytecode (compiled on the owner's PC by the CLI with Lune's luau.compile) runs in the vendored Fiu VM
--- (vendor/fiu, MIT, pinned commit; no loadstring anywhere) on a kernel thread (a swap can't end it), in a fresh
--- environment (game, workspace, Enum, Instance, the datatypes, task, typeof, the standard libraries, captured print /
--- warn, inspect, players, and the running generation's TypeTorch / modules through its api:onRemoteDebug handler, op
--- "exec.env"). Every snippet has an interrupt budget (EXEC_INTERRUPTS: loops and calls; `while true do end` ends with
--- "interrupt budget exhausted") and a wall-clock deadline of `timeout` s (yields allowed); either closes the VM
--- (luau_close). Output is also written to the server log as "[exec <id8>] ...". One log line per request.
+-- (vendor/fiu, MIT, pinned commit, TypeTorch's hardening listed in its header; no loadstring anywhere) on a kernel thread
+-- (a swap can't end it), in a fresh environment (game, workspace, Enum, Instance, the datatypes, task, typeof, the
+-- standard libraries, captured print / warn, inspect, players, `require` of ModuleScript Instances outside the kernel's
+-- own containers, and the running generation's TypeTorch / modules through its api:onRemoteDebug handler, op
+-- "exec.env"). Every snippet has an interrupt budget (EXEC_INTERRUPTS: loops, backward jumps and calls; `while true do
+-- end` ends with "interrupt budget exhausted") and a wall-clock deadline of `timeout` s (yields allowed). The VM is
+-- CLOSED after every run (ok, error, budget or deadline) before its returns are read, so nothing the snippet left
+-- behind (a connection, a spawned thread, a metamethod) runs VM code afterwards. Output is scrubbed of the settings'
+-- secrets and then also written to the server log as "[exec <id8>] ...". One summary log line per request, with the
+-- signer's fingerprint.
+--
+-- Honest limit (plans/37 v2): a signed snippet is full trust on this server. The require limits, the configure lock and
+-- the captured functions stop accidents and casual tampering (a payload replacing module fields), not a determined
+-- signer.
 
 local Constants = require(game:GetService("ReplicatedStorage"):WaitForChild("TypeTorchKernelShared"):WaitForChild("Constants"))
 
@@ -38,14 +50,37 @@ local function now()
 end
 
 local deps = {
-	-- Signing.luau: execCanonical, verifyExec(fields, sig, sigF), refresh(reason), base64Decode(text).
-	signing = nil,
+	-- Signing.luau, passed as function VALUES (captured by the kernel before any payload runs, never looked up on the
+	-- Signing table later): verifyExec(fields, sig) -> (ok, why, signer), refreshKeys(reason) -> (read, changed),
+	-- keysLoaded() -> boolean, base64Decode(text) -> buffer?.
+	verifyExec = nil,
+	refreshKeys = function(_reason)
+		return false, false
+	end,
+	keysLoaded = function()
+		return false
+	end,
+	base64Decode = nil,
 	-- SHA256(buffer) -> hex (vendor/ed25519/SHA256.luau).
 	sha256 = nil,
-	-- () -> Fiu module (vendor/fiu/Fiu.luau), loaded on first use; nil or an error = no VM on this server.
+	-- () -> { luau_load, luau_newsettings } (vendor/fiu/Fiu.luau; the kernel captures both at boot); nil or an error = no
+	-- VM on this server.
 	fiu = function()
 		return nil
 	end,
+	-- () -> ((text) -> text): a scrubber with the current secrets (RemoteDebug.scrubber), for the server log lines.
+	scrubber = function()
+		return function(text)
+			return text
+		end
+	end,
+	-- () -> { Instance }: the kernel's own containers (TypeTorchKernel, TypeTorchKernelShared, TypeTorchKernelClient);
+	-- the snippet's `require` refuses ModuleScripts inside them (also anything under an ancestor named TypeTorchKernel*).
+	kernelContainers = function()
+		return {}
+	end,
+	-- The real require (the snippet's is a checked wrapper).
+	require = require,
 	jobId = "",
 	-- () -> the signed settings' backend.exec value (any), or nil.
 	config = function()
@@ -92,11 +127,21 @@ local state = {
 	starts = {}, -- deps.clock() of the runs in the last minute
 }
 local stats = { runs = 0, refused = {}, last = nil }
+-- Set by RemoteExec.lock() (the kernel, right after its live configure): from then on configure and _reset refuse, so
+-- a payload can't swap the checks, the signing functions or the VM.
+local locked = false
 
 function RemoteExec.configure(overrides)
+	if locked then
+		error("RemoteExec is locked: the kernel configured it at boot", 2)
+	end
 	for key, value in overrides do
 		deps[key] = value
 	end
+end
+
+function RemoteExec.lock()
+	locked = true
 end
 
 -- Settings ---------------------------------------------------------------------------------------------------------
@@ -331,12 +376,13 @@ end
 -- Checks ---------------------------------------------------------------------------------------------------------------
 
 -- Counts the refusal, writes its log line and ends the op with the code (RemoteDebug answers { ok = false, error }).
-local function refuse(code: string, args: any)
+-- 0.6.0 v2: the error is { code, signer? } (RemoteDebug.run answers { ok = false, error = code, signer? }).
+local function refuse(code: string, args: any, signer: string?)
 	stats.refused[code] = (stats.refused[code] or 0) + 1
 	local id = if typeof(args) == "table" and typeof(args.id) == "string" then args.id else ""
-	local id8 = if string.match(id, "^[0-9a-f]+$") then string.sub(id, 1, 8) else "?"
-	deps.print(`[TypeTorch] exec {id8}: refused ({code})`)
-	error(code, 0)
+	local id8 = if #id <= 64 and string.match(id, "^[0-9a-f]+$") then string.sub(id, 1, 8) else "?"
+	deps.print(`[TypeTorch] exec {id8}: refused ({code}){if signer then `, signed by {signer}` else ""}`)
+	error({ code = code, signer = signer }, 0)
 end
 
 local function isHex(text: any, length: number): boolean
@@ -354,7 +400,7 @@ end
 
 -- The request's shape: (fields for the signed text, bytecode bytes) or nil.
 local function shape(args)
-	if typeof(args) ~= "table" or args.v ~= 1 then
+	if typeof(args) ~= "table" or args.v ~= 2 then -- v2 args only (v1 requests are refused, like their signed text)
 		return nil
 	end
 	local timeout = if args.timeout == nil then (Constants.EXEC_TIMEOUT_DEFAULT or 10) else args.timeout
@@ -367,10 +413,11 @@ local function shape(args)
 	if typeof(timeout) ~= "number" or timeout % 1 ~= 0 or timeout < 1 or timeout > (Constants.EXEC_TIMEOUT_MAX or 30) then
 		return nil
 	end
-	if args.sig == nil and args.sigF == nil then
+	-- v2: the main key's `sig` only; a `sigF` is ignored (never checked, never a reason to refuse).
+	if typeof(args.sig) ~= "string" or #args.sig > 200 then
 		return nil
 	end
-	if (args.sig ~= nil and typeof(args.sig) ~= "string") or (args.sigF ~= nil and typeof(args.sigF) ~= "string") then
+	if args.rules ~= "dev" and args.rules ~= "prod" then
 		return nil
 	end
 	if args.label ~= nil and (typeof(args.label) ~= "string" or utf8.len(args.label) == nil or utf8.len(args.label) > 80) then
@@ -382,7 +429,7 @@ local function shape(args)
 	if typeof(args.bytecode) ~= "string" or #args.bytecode == 0 or #args.bytecode > math.ceil((Constants.EXEC_BYTECODE_MAX or 65536) / 3) * 4 + 4 then
 		return nil
 	end
-	local decoded = deps.signing.base64Decode(args.bytecode)
+	local decoded = deps.base64Decode(args.bytecode)
 	if not decoded or buffer.len(decoded) == 0 or buffer.len(decoded) > (Constants.EXEC_BYTECODE_MAX or 65536) then
 		return nil
 	end
@@ -391,7 +438,7 @@ local function shape(args)
 	if version < 3 or version > 14 then
 		return nil
 	end
-	return { id = args.id, j = deps.jobId, h = args.h, exp = args.exp, engine = "vm", timeout = timeout }, decoded
+	return { id = args.id, j = deps.jobId, h = args.h, exp = args.exp, engine = "vm", timeout = timeout, rules = args.rules }, decoded
 end
 
 local function takeRate(): boolean
@@ -429,6 +476,48 @@ local REAL = {
 	debug = debug, buffer = buffer, vector = vector, task = task,
 }
 
+-- The snippet's `require` (v2): a ModuleScript Instance only (no asset ids: nothing is fetched from the catalog), and
+-- never one inside the kernel's own containers (an ancestor named TypeTorchKernel*, or one of deps.kernelContainers):
+-- a snippet doesn't get a handle on the kernel's modules by accident. Full trust otherwise (plans/37: a signed snippet
+-- can do anything the server can); this is a guard rail, not a sandbox.
+local KERNEL_PREFIX = "TypeTorchKernel"
+
+local function checkedRequire(target)
+	if typeof(target) ~= "Instance" then
+		error("require: exec requires ModuleScript Instances only (no asset ids)", 0)
+	end
+	local node, depth = target, 0
+	while node ~= nil and depth < 200 do
+		local okName, name = pcall(function()
+			return node.Name
+		end)
+		if okName and typeof(name) == "string" and string.sub(name, 1, #KERNEL_PREFIX) == KERNEL_PREFIX then
+			error("require: the kernel's own modules are off limits to exec", 0)
+		end
+		local okParent, parent = pcall(function()
+			return node.Parent
+		end)
+		node = if okParent then parent else nil
+		depth += 1
+	end
+	local okList, containers = pcall(deps.kernelContainers)
+	if okList and typeof(containers) == "table" then
+		for _, container in containers do
+			local inside = target == container
+			if not inside then
+				local okCheck, result = pcall(function()
+					return target:IsDescendantOf(container)
+				end)
+				inside = okCheck and result == true
+			end
+			if inside then
+				error("require: the kernel's own modules are off limits to exec", 0)
+			end
+		end
+	end
+	return deps.require(target)
+end
+
 local function buildEnv(run)
 	local env = {}
 	for _, name in STANDARD do
@@ -444,6 +533,7 @@ local function buildEnv(run)
 	end
 	env.script = nil
 	env.getfenv, env.setfenv, env.loadstring = nil, nil, nil
+	env.require = checkedRequire
 	-- error(message) from the snippet: no position (it would name the VM's file); the traceback has the line.
 	env.error = function(message, level)
 		if typeof(message) == "string" then
@@ -507,6 +597,17 @@ local function runSnippet(bytecode: buffer, timeout: number, id8: string, caller
 	local finished = false
 	local run = { notes = {}, caller = caller }
 	local maxLines, maxBytes = Constants.EXEC_OUTPUT_LINES or 2000, Constants.EXEC_OUTPUT_BYTES or 131072
+	local scrub = function(text)
+		return text
+	end
+	local okScrubber, scrubber = pcall(deps.scrubber)
+	if okScrubber and typeof(scrubber) == "function" then
+		scrub = function(text)
+			local ok, scrubbed = pcall(scrubber, text)
+			-- A scrub that fails logs nothing of the line rather than the raw text.
+			return if ok and typeof(scrubbed) == "string" then scrubbed else "<output not logged: the scrub failed>"
+		end
+	end
 
 	function run.capture(kind: string, ...)
 		if finished then
@@ -520,7 +621,8 @@ local function runSnippet(bytecode: buffer, timeout: number, id8: string, caller
 			parts[index] = if ok and typeof(text) == "string" then text else typeof(value)
 		end
 		local text = safeText(table.concat(parts, " "))
-		local logged = `[exec {id8}] {string.sub(text, 1, 2000)}`
+		-- v2: the server log (and the bundles and log views built from it) gets the scrubbed text only.
+		local logged = `[exec {id8}] {scrub(string.sub(text, 1, 2000))}`
 		if kind == "warning" then
 			deps.warn(logged)
 		else
@@ -609,10 +711,12 @@ local function runSnippet(bytecode: buffer, timeout: number, id8: string, caller
 		deps.wait(0.05)
 	end
 	if not done then
-		-- The snippet yielded past the deadline: close the VM (it stops at its next instruction when resumed).
+		-- The snippet yielded past the deadline (it stops at its next instruction when resumed).
 		stop = stop or "timeout"
-		close()
 	end
+	-- v2: ALWAYS close the VM, before the returns are read: a connection, a spawned thread or a metamethod the snippet
+	-- left behind never runs VM code again (a closed VM's functions return nothing).
+	close()
 	finished = true
 	result.ms = math.floor((deps.clock() - started) * 1000 + 0.5)
 	result.interrupts = interrupts
@@ -664,7 +768,17 @@ local function runSnippet(bytecode: buffer, timeout: number, id8: string, caller
 	return result, run.notes, truncated
 end
 
--- The op `exec` (RemoteDebug.luau's kernel op): (args, caller) -> the result table; refusals are errors "<code>".
+-- The unsigned label, for the audit and the log line: no control characters at all (v2), valid UTF-8.
+local function cleanLabel(label: any): string?
+	if typeof(label) ~= "string" then
+		return nil
+	end
+	-- Control characters out first (safeText would turn them into spaces), then valid UTF-8.
+	local text = safeText((string.gsub(label, "%c", "")))
+	return if text ~= "" then text else nil
+end
+
+-- The op `exec` (RemoteDebug.luau's kernel op): (args, caller) -> the result table; refusals are errors { code, signer? }.
 function RemoteExec.execute(args: any, caller: any)
 	local config = currentConfig()
 	if not config.enabled then
@@ -682,11 +796,15 @@ function RemoteExec.execute(args: any, caller: any)
 	if deps.jobId == "" or (args.j ~= nil and args.j ~= deps.jobId) then
 		refuse("wrong_job", args)
 	end
+	-- v2: the signer names the tier it meant (signed); a prod request never runs on a dev server or the other way round.
+	if fields.rules ~= serverRules then
+		refuse("rules_mismatch", args)
+	end
 	local unix = deps.time()
 	if unix > fields.exp + (Constants.EXEC_EXP_SKEW or 30) then
 		refuse("expired", args)
 	end
-	if fields.exp > unix + (Constants.EXEC_EXP_AHEAD or 600) then
+	if fields.exp > unix + (Constants.EXEC_EXP_AHEAD or 180) then
 		refuse("too_far", args)
 	end
 	if state.seen[fields.id] then
@@ -695,23 +813,31 @@ function RemoteExec.execute(args: any, caller: any)
 	if deps.sha256(bytecode) ~= fields.h then
 		refuse("hash", args)
 	end
-	local verified = deps.signing.verifyExec(fields, args.sig, args.sigF)
+	-- v2: main keys only, from the LOADED key asset: no fallback key, so nothing runs before the asset loaded here.
+	local okLoaded, loaded = pcall(deps.keysLoaded)
+	if not (okLoaded and loaded == true) then
+		refuse("keys_pending", args)
+	end
+	local verifyOk, verified, _, signer = pcall(deps.verifyExec, fields, args.sig)
+	verified = verifyOk and verified == true
 	if not verified then
 		-- The keys may have just rotated: one key asset re-read (rate-limited by Signing), then once more.
-		local refreshOk, _, changed = pcall(deps.signing.refresh, "failure")
+		local refreshOk, _, changed = pcall(deps.refreshKeys, "failure")
 		if refreshOk and changed then
-			verified = deps.signing.verifyExec(fields, args.sig, args.sigF)
+			verifyOk, verified, _, signer = pcall(deps.verifyExec, fields, args.sig)
+			verified = verifyOk and verified == true
 		end
 	end
 	if not verified then
 		refuse("signature", args)
 	end
+	signer = if typeof(signer) == "string" and string.match(signer, "^[0-9a-f]+$") then signer else "?"
 	remember(fields.id)
 	if state.busy then
-		refuse("busy", args)
+		refuse("busy", args, signer)
 	end
 	if not takeRate() then
-		refuse("rate_limited", args)
+		refuse("rate_limited", args, signer)
 	end
 	state.busy = true
 	local id8 = string.sub(fields.id, 1, 8)
@@ -723,6 +849,8 @@ function RemoteExec.execute(args: any, caller: any)
 	if #notes > 0 then
 		result.notes = notes
 	end
+	result.signer = signer
+	result.rules = serverRules
 	-- The whole answer fits EXEC_RESULT_MAX (with room for the scrub): the newest output goes first, then the returns.
 	local limit = (Constants.EXEC_RESULT_MAX or 262144) - 8192
 	local encodeOk, encoded = pcall(deps.encode, result)
@@ -741,10 +869,19 @@ function RemoteExec.execute(args: any, caller: any)
 	result.truncated = if truncated then true else nil
 	result.ms = result.ms or 0
 	stats.runs += 1
-	stats.last = { id8 = id8, ok = result.ok == true, ms = result.ms, at = unix }
+	stats.last = { id8 = id8, ok = result.ok == true, ms = result.ms, at = unix, signer = signer, rules = serverRules }
 	local who = if typeof(caller) == "table" and caller.kind == "roblox" then `owner {caller.userId}` else "the admin token"
-	local label = if typeof(args.label) == "string" and args.label ~= "" then ` ({safeText(args.label)})` else ""
-	deps.print(`[TypeTorch] exec {id8}{label} by {who}: {if result.ok then "ok" else "error"} in {result.ms} ms, {result.interrupts or 0} interrupts`)
+	local labelText = cleanLabel(args.label)
+	local label = ""
+	if labelText then
+		local okScrub, scrubber = pcall(deps.scrubber)
+		local okText, scrubbed = false, nil
+		if okScrub and typeof(scrubber) == "function" then
+			okText, scrubbed = pcall(scrubber, labelText)
+		end
+		label = ` ({if okText and typeof(scrubbed) == "string" then scrubbed else "label not logged"})`
+	end
+	deps.print(`[TypeTorch] exec {id8}{label} by {who}, signed by {signer} ({serverRules} rules): {if result.ok then "ok" else "error"} in {result.ms} ms, {result.interrupts or 0} interrupts`)
 	return result
 end
 
@@ -757,13 +894,26 @@ function RemoteExec.info()
 		engines = { "vm" },
 		runs = stats.runs,
 		running = state.busy,
+		keysPending = (function()
+			local ok, loaded = pcall(deps.keysLoaded)
+			return if ok and loaded == true then nil else true
+		end)(),
 		refused = table.clone(stats.refused),
 		last = if stats.last then table.clone(stats.last) else nil,
 	}
 end
 
--- Tests: start over.
+-- 0.6.0 v2: the heartbeat's fields: `xr` = snippets run on this server (omitted while 0; a server with xr > 0 is
+-- "exec'd": the explorer badges it, treat it as untrusted until it closes). `x` stays the A/B experiment flag.
+function RemoteExec.heartbeat()
+	return if stats.runs > 0 then { xr = stats.runs } else nil
+end
+
+-- Tests only: start over. Refused once the kernel locked the module (a payload can't wipe the replay ids or counts).
 function RemoteExec._reset()
+	if locked then
+		error("RemoteExec._reset is for tests only (the module is locked)", 2)
+	end
 	state.busy = false
 	table.clear(state.seen)
 	table.clear(state.seenOrder)

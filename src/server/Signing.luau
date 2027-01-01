@@ -20,7 +20,8 @@
 --   pin messages (TypeTorch/pin):     tt1pin \n b \n a \n jobs \n pct \n by \n t \n unpin
 --   the settings record (0.3.8):      tt1settings \n seq \n at \n body   (body = the exact JSON text stored; plans/20)
 --   soft shutdown orders (0.5.14):    tt1ss \n pl \n pv \n by \n t \n n   (pl = the place id; n = the nonce, letters and digits)
---   a remote exec request (0.6.0):    tt1exec \n id \n j \n h \n exp \n engine \n timeout   (plans/37 "Contract v1")
+--   a remote exec request (0.6.0):    tt1exec2 \n id \n j \n h \n exp \n engine \n timeout \n rules   (plans/37
+--                                     "Contract v2"; MAIN keys only, never the fallback key: Signing.verifyExec)
 -- Integers in base 10 (string.format("%d"): no sign, exponent, leading zeros or fraction); `r` is "1" (rollback),
 -- "resign" (the CLI re-signed the head after `keys rotate`: same asset, new seq) or ""; `unpin` is "1" or ""; absent
 -- optional fields are ""; `jobs` is the job ids joined by "," in message order.
@@ -30,6 +31,9 @@
 
 local Ed25519 = require("./vendor/ed25519/Ed25519")
 local SHA256 = require("./vendor/ed25519/SHA256")
+-- 0.6.0 (plans/37 v2): captured at load (before any payload runs): game code can require the vendored module and replace
+-- its fields; the exec check (Signing.verifyExec) calls only these locals.
+local ed25519Verify = Ed25519.verify
 
 local Signing = {}
 
@@ -41,7 +45,8 @@ local TWIN_TAG = "tt1twin"
 local SOFT_TAG = "tt1ss"
 -- 0.5.15: a ticket that also names the branch the server takes the candidate under (`b`, preview).
 local REHEARSAL_BRANCH_TAG = "tt1rehearsal2"
-local EXEC_TAG = "tt1exec"
+-- 0.6.0 (plans/37 "Contract v2"): the v1 text "tt1exec" is never accepted; v2 adds the signed rules tier.
+local EXEC_TAG = "tt1exec2"
 
 -- Minimum seconds between two key asset reads, by reason. Rekey hints are unsigned (anyone in the universe can send
 -- one) and failed signatures can be provoked, so both are rate-limited; a hint inside the window is not lost (the
@@ -93,6 +98,9 @@ function Signing.base64Decode(text: any): buffer?
 	end
 	return out
 end
+
+-- 0.6.0: captured for the exec check (game code can replace module fields, not this local).
+local base64DecodeLocal = Signing.base64Decode
 
 -- Canonical strings ------------------------------------------------------------------------------------------------
 
@@ -185,21 +193,23 @@ function Signing.softCanonical(fields): (string?, string?)
 	return table.concat({ SOFT_TAG, pl, pv, by, t, n }, "\n"), nil
 end
 
--- 0.6.0 (plans/37, remote exec): the signed string of an exec request ({ id, j, h, exp, engine, timeout }): id = 32
--- lowercase hex, j = the target JobId ([A-Za-z0-9-], 1-64), h = SHA-256 of the bytecode (64 lowercase hex), exp = unix
--- seconds, engine = "vm", timeout = whole seconds 1-30. nil and a reason when a field is missing or bad.
-function Signing.execCanonical(fields): (string?, string?)
+-- 0.6.0 (plans/37 "Contract v2", remote exec): the signed string of an exec request ({ id, j, h, exp, engine, timeout,
+-- rules }): id = 32 lowercase hex, j = the target JobId ([A-Za-z0-9-], 1-64), h = SHA-256 of the bytecode (64 lowercase
+-- hex), exp = unix seconds, engine = "vm", timeout = whole seconds 1-30, rules = "dev" | "prod" (the tier the signer
+-- meant; the kernel refuses rules_mismatch when it isn't this server's effective rules). nil and a reason when a field
+-- is missing or bad. A local (Signing.execCanonical is a copy for tests): verifyExec never looks it up on the module.
+local function execCanonical(fields): (string?, string?)
 	if typeof(fields) ~= "table" then
 		return nil, "no fields"
 	end
-	local id, j, h, engine = fields.id, fields.j, fields.h, fields.engine
-	if typeof(id) ~= "string" or not string.match(id, "^%x+$") or #id ~= 32 or string.lower(id) ~= id then
+	local id, j, h, engine, rules = fields.id, fields.j, fields.h, fields.engine, fields.rules
+	if typeof(id) ~= "string" or #id ~= 32 or not string.match(id, "^[0-9a-f]+$") then
 		return nil, "bad id"
 	end
 	if typeof(j) ~= "string" or #j < 1 or #j > 64 or not string.match(j, "^[%w%-]+$") then
 		return nil, "bad j"
 	end
-	if typeof(h) ~= "string" or #h ~= 64 or not string.match(h, "^%x+$") or string.lower(h) ~= h then
+	if typeof(h) ~= "string" or #h ~= 64 or not string.match(h, "^[0-9a-f]+$") then
 		return nil, "bad h"
 	end
 	local exp, timeout = decimal(fields.exp), decimal(fields.timeout)
@@ -212,18 +222,12 @@ function Signing.execCanonical(fields): (string?, string?)
 	if engine ~= "vm" then
 		return nil, "bad engine"
 	end
-	return table.concat({ EXEC_TAG, id, j, h, exp, engine, timeout }, "\n"), nil
-end
-
--- An exec request: canonical string + signatures, under the same rule as deploys (sig once the key asset loaded, else
--- sigF against the fallback key).
-function Signing.verifyExec(fields, sig: any, sigF: any): (boolean, string?, string?)
-	local canonical, why = Signing.execCanonical(fields)
-	if not canonical then
-		return false, why, nil
+	if rules ~= "dev" and rules ~= "prod" then
+		return nil, "bad rules"
 	end
-	return Signing.verify(canonical, sig, sigF)
+	return table.concat({ EXEC_TAG, id, j, h, exp, engine, timeout, rules }, "\n"), nil
 end
+Signing.execCanonical = execCanonical
 
 -- A key's short fingerprint: the first 8 hex digits of the SHA-256 of its raw 32 bytes (the CLI prints the same).
 function Signing.fingerprint(key: buffer): string
@@ -640,6 +644,37 @@ function Signing.verify(canonical: string, sig: any, sigF: any): (boolean, strin
 	verdictCount += 1
 	return ok, why, by
 end
+
+-- 0.6.0 (plans/37 "Contract v2"): an exec request, checked against the LOADED key asset's main keys only (PublicKeys
+-- minus RevokedKeys). Never the baked fallback key and never `sigF`: until the key asset has loaded on this server the
+-- answer is (false, "keys_pending"). Returns (ok, why, signer) where signer is the verifying key's fingerprint (8 hex).
+-- Only locals inside (the canonical text, base64, Ed25519, the key list), so a payload that replaces Signing's or the
+-- vendored modules' fields can't change what this accepts. Not memoized (execs are rare).
+local function verifyExec(fields, sig: any): (boolean, string?, string?)
+	local canonical, why = execCanonical(fields)
+	if not canonical then
+		return false, why, nil
+	end
+	if not loaded then
+		return false, "keys_pending", nil
+	end
+	if #activeKeys == 0 then
+		return false, "the key asset lists no usable public key", nil
+	end
+	local signature = base64DecodeLocal(sig)
+	if not signature or buffer.len(signature) ~= 64 then
+		return false, "malformed sig", nil
+	end
+	local message = buffer.fromstring(canonical)
+	for _, key in activeKeys do
+		if ed25519Verify(message, key.bytes, signature) then
+			-- Computed here (not the fingerprints cache, which Signing.fingerprint fills): the audit trail names the real key.
+			return true, nil, string.sub((SHA256(key.bytes)), 1, 8)
+		end
+	end
+	return false, "sig matches no trusted key", nil
+end
+Signing.verifyExec = verifyExec
 
 -- A deploy message (or a head converted with headFields): canonical string + signatures.
 function Signing.verifyDeploy(fields, sig: any, sigF: any): (boolean, string?, string?)

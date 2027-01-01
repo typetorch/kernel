@@ -4661,6 +4661,14 @@ if MODES38.errors then
 		local list = posts("/v1/fleet/heartbeat")
 		return #list > 0 and list[#list].body.region == "IAD" and status().fleet.region == "IAD"
 	end)())
+	check("errors: heartbeats carry rules (0.6.0: the effective rules) and no xr (no exec ran; x stays the A/B flag)", (function()
+		local list = posts("/v1/fleet/heartbeat")
+		local body = #list > 0 and list[#list].body
+		return body and (body.rules == "dev" or body.rules == "prod") and body.rules == status().rules and body.xr == nil
+	end)(), (function()
+		local list = posts("/v1/fleet/heartbeat")
+		return #list > 0 and `{tostring(list[#list].body.rules)} vs {tostring(status().rules)}` or "no heartbeat"
+	end)())
 	local rider = joinPlayer(424242424, "Rider", nil, false)
 	rider.DisplayName = "Speedy"
 	services.Players.PlayerAdded:Fire(rider)
@@ -5241,7 +5249,7 @@ if MODES38.remoteDebug then
 	-- refused as disabled before anything else; status().remoteDebug.exec reports it off with the default rules. The
 	-- framework's in-process env op is never reachable over the wire.
 	rd.queue = {
-		command("e1", "exec", { v = 1, id = string.rep("a", 32), h = string.rep("b", 64), exp = 1, engine = "vm", timeout = 10, bytecode = "AAAA", sig = "x" }),
+		command("e1", "exec", { v = 2, id = string.rep("a", 32), h = string.rep("b", 64), exp = 1, engine = "vm", timeout = 10, rules = "dev", bytecode = "AAAA", sig = "x" }),
 		command("e2", "exec.env"),
 	}
 	check("remote exec: an exec without backend.exec in the signed settings is refused as disabled", waitFor("exec answer", function()
@@ -5251,6 +5259,16 @@ if MODES38.remoteDebug then
 	check("remote exec: status().remoteDebug.exec = off, rules dev, one refusal counted", (function()
 		local info = SMOKE.kernel:status().remoteDebug.exec
 		return info ~= nil and info.enabled == false and info.rules[1] == "dev" and #info.rules == 1 and info.refused.disabled == 1 and info.runs == 0
+	end)())
+	-- 0.6.0 v2: the kernel locked RemoteExec after its live configure: a payload that requires the module can't swap its
+	-- checks (configure) or wipe its replay ids and counts (_reset).
+	check("remote exec: RemoteExec is locked after boot (configure and _reset refuse)", (function()
+		local module = requireInstance(kernelFolder:FindFirstChild("RemoteExec"))
+		local configured = pcall(module.configure, { verifyExec = function()
+			return true, nil, "evil"
+		end })
+		local reset = pcall(module._reset)
+		return not configured and not reset
 	end)())
 	-- The running generation installs its hook (the framework does it in its devtools); an answer holding the key.
 	local calls = {}
