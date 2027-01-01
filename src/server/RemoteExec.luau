@@ -5,7 +5,8 @@
 -- The request comes over the remote-debug poll (RemoteDebug.luau: the signed settings' backend, owners only, the
 -- command rate limit, the secret scrub of every answer). On top of that, this module checks, in this order (each
 -- refusal is the command answer { ok = false, error = "<code>", signer? }, counted in info().refused[code]):
---   disabled       the signed settings' backend.exec.enabled is not true (the kill switch);
+--   disabled       the signed settings' backend.exec.enabled is not true (the kill switch); keys_pending instead while
+--                  the key asset hasn't loaded here (exec reads backend.exec only from a main-key-verified copy);
 --   rules          this server's rules ("dev" | "prod") are not in backend.exec.rules (default EXEC_DEFAULT_RULES);
 --   bad_request    the args' shape: { v = 2, id (32 lowercase hex), h (64 lowercase hex), exp, engine = "vm",
 --                  timeout (1-30, default 10), rules ("dev" | "prod"), bytecode (base64, at most EXEC_BYTECODE_MAX
@@ -784,7 +785,10 @@ end
 function RemoteExec.execute(args: any, caller: any)
 	local config = currentConfig()
 	if not config.enabled then
-		refuse("disabled", args)
+		-- Until the key asset loads, the kernel reads backend.exec from no settings copy (only a main-key-verified one
+		-- counts), so "off" may just mean "not known yet": say keys_pending then, so the caller knows to retry.
+		local okLoaded, loaded = pcall(deps.keysLoaded)
+		refuse(if okLoaded and loaded == true then "disabled" else "keys_pending", args)
 	end
 	local okRules, rules = pcall(deps.rules)
 	local serverRules = if okRules and rules == "dev" then "dev" else "prod"

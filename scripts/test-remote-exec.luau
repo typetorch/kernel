@@ -550,6 +550,11 @@ do
 	end })
 	result = exec(req("return 1"))
 	check("keys_pending: no key asset loaded yet -> refused before the signature", refusedWith(result, "keys_pending") and result.signer == nil, result and result.error)
+	local savedExecConfig = execConfig
+	execConfig = nil
+	result = exec(req("return 1"))
+	check("keys_pending: exec off while the keys are pending reads keys_pending, not disabled", refusedWith(result, "keys_pending"), result and result.error)
+	execConfig = savedExecConfig
 	check("status: keysPending while the key asset hasn't loaded", RemoteExec.info().keysPending == true)
 	RemoteExec.configure({ keysLoaded = Signing.loaded })
 	check("status: no keysPending once it loaded", RemoteExec.info().keysPending == nil)
@@ -601,7 +606,7 @@ do
 	check("owners_only: a Roblox non-owner", refusedWith(result, "owners_only"), result and result.error)
 
 	local info = RemoteExec.info()
-	check("status: refusals counted by code", info.refused.disabled == 3 and info.refused.rules == 4 and info.refused.bad_request == 22 and info.refused.wrong_job == 1 and info.refused.rules_mismatch == 2 and info.refused.expired == 1 and info.refused.too_far == 1 and info.refused.replay == 1 and info.refused.hash == 1 and info.refused.keys_pending == 1 and info.refused.busy == 1 and info.refused.rate_limited == 1, serde.encode("json", info.refused))
+	check("status: refusals counted by code", info.refused.disabled == 3 and info.refused.rules == 4 and info.refused.bad_request == 22 and info.refused.wrong_job == 1 and info.refused.rules_mismatch == 2 and info.refused.expired == 1 and info.refused.too_far == 1 and info.refused.replay == 1 and info.refused.hash == 1 and info.refused.keys_pending == 2 and info.refused.busy == 1 and info.refused.rate_limited == 1, serde.encode("json", info.refused))
 	check("status: signature refusals counted", info.refused.signature == 8, info.refused.signature)
 	check("refusals: an unsigned refusal names no signer", refusedWith(result, "owners_only") and result.signer == nil)
 	local refusedLine = false
@@ -907,6 +912,45 @@ do
 		end
 	end
 	check("Fiu: every truncated bytecode is refused", allFailed)
+
+	-- Line info for a function without instructions: intervals would underflow to 2^32.
+	-- v6, types v1, 0 strings, 1 proto: maxstack 1, params 0, ups 0, vararg 0, flags 0, typesize 0, sizecode 0, sizek 0,
+	-- sizep 0, linedefined 0, debugname 0, lineinfo on, linegaplog2 0.
+	local okEmpty, whyEmpty = deserialize(string.char(6, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0))
+	check("Fiu: line info with sizecode 0 is refused", not okEmpty and string.find(tostring(whyEmpty), "without instructions", 1, true) ~= nil, whyEmpty)
+	-- One RETURN, line info on (gap 0 -> 1 interval = 1 + 4 bytes needed), only 2 bytes left.
+	local okShort, whyShort = deserialize(string.char(6, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 22, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0))
+	check("Fiu: line info larger than the bytecode is refused", not okShort and string.find(tostring(whyShort), "line info is larger", 1, true) ~= nil, whyShort)
+
+	-- BREAK whose original opcode is BREAK (hand-made bytecode): no spin without a debugger.
+	local module = Fiu.luau_deserialize(luau.compile("return 1", { optimizationLevel = 1, debugLevel = 1 }))
+	module.mainProto.code[1].opcode, module.mainProto.code[1].opname = 1, "BREAK"
+	module.mainProto.debugcode[1] = 1
+	local settings = Fiu.luau_newsettings()
+	local interrupts, steps = 0, 0
+	settings.callHooks.interruptHook = function()
+		interrupts += 1
+	end
+	settings.callHooks.stepHook = function()
+		steps += 1
+		if steps > 100000 then
+			error("spins", 0)
+		end
+	end
+	local okBreak, whyBreak = pcall(Fiu.luau_load(module, {}, settings))
+	check("Fiu: BREAK without a breakHook is refused (no spin), after one interrupt", not okBreak and string.find(tostring(whyBreak), "BREAK without a debugger", 1, true) ~= nil and interrupts == 1, whyBreak)
+	settings.callHooks.breakHook = function()
+		return false
+	end
+	settings.callHooks.interruptHook = function()
+		interrupts += 1
+		if interrupts > 50 then
+			error("budget", 0)
+		end
+	end
+	steps = 0
+	okBreak, whyBreak = pcall(Fiu.luau_load(module, {}, settings))
+	check("Fiu: BREAK with a breakHook still counts against the interrupt budget", not okBreak and string.find(tostring(whyBreak), "budget", 1, true) ~= nil, whyBreak)
 end
 
 -- 4. runAll waits for an exec past RD_OP_TIMEOUT ------------------------------------------------------------------------
@@ -927,6 +971,138 @@ do
 	check("status().remoteDebug.exec: runs and last", info and info.runs > 30 and info.last and #info.last.id8 == 8 and info.last.ok == true and info.last.at == UNIX and typeof(info.last.ms) == "number")
 	check("status().remoteDebug.exec: not running", info and info.running == false)
 	check("parseConfig: rules default, junk dropped", RemoteExec.parseConfig({ enabled = true }).rules[1] == "dev" and #RemoteExec.parseConfig({ enabled = true, rules = { "prod", "nope", "prod" } }).rules == 1)
+end
+
+-- 5b. keys_pending end to end: the real Settings (mainVerified) + a real Signing whose key asset hasn't loaded ----------
+do
+	local serdeJson = function(text)
+		return serde.decode("json", text)
+	end
+	local settingsStored = nil
+	local settingsGame = {
+		GetService = function(_, name)
+			if name == "ReplicatedStorage" then
+				return game:GetService(name)
+			elseif name == "DataStoreService" then
+				return { GetDataStore = function()
+					return { GetAsync = function()
+						return settingsStored
+					end }
+				end }
+			elseif name == "HttpService" then
+				return {
+					JSONDecode = function(_, text)
+						return serdeJson(text)
+					end,
+					JSONEncode = function(_, value)
+						return serde.encode("json", value)
+					end,
+				}
+			end
+			error(`unexpected service {name}`)
+		end,
+	}
+	local Settings = luau.load(fs.readFile("src/server/Settings.luau"), { debugName = "Settings.luau", environment = setmetatable({
+		game = settingsGame,
+		task = task,
+		DateTime = { fromIsoDate = function()
+			return { UnixTimestamp = 0 }
+		end },
+		require = function(target)
+			if target == "Constants" then
+				return Constants
+			end
+			error(`unexpected require {tostring(target)}`)
+		end,
+	}, { __index = getfenv(0) }) })()
+	-- A real Signing on a "new server": key asset 99 not read yet, the fallback key baked.
+	local Live = luau.load(fs.readFile("src/server/Signing.luau"), { debugName = "Signing.luau", environment = setmetatable({
+		task = task,
+		require = function(path)
+			return require(string.gsub(path, "^%./", "../src/server/"))
+		end,
+	}, { __index = getfenv(0) }) })()
+	local liveClock = 50000
+	Live.configure({
+		warn = function() end,
+		print = function() end,
+		now = function()
+			return liveClock
+		end,
+		unixNow = function()
+			return UNIX
+		end,
+		loadKeys = function()
+			return { publicKeys = MAIN, revokedKeys = "", version = 1 }
+		end,
+		onKeysChanged = function()
+			Settings.recheck()
+		end,
+	})
+	Live.init({ GetAttribute = function(_, name)
+		return ({ KeyAssetId = 99, FallbackPublicKey = FALLBACK })[name]
+	end })
+	Settings.configure({ signing = Live, warn = function() end, print = function() end })
+	local fallbackSeedHex = SHA256(buffer.fromstring("TypeTorch test vector: fallback key (public, never use)"))
+	local fallbackSeed = base64((string.gsub(fallbackSeedHex, "%x%x", function(pair)
+		return string.char(tonumber(pair, 16))
+	end)))
+	local body = '{"backend":{"url":"https://backend.example.test","exec":{"enabled":true,"rules":["dev"]}}}'
+	local function settingsRecord(seq, seed, asFallback)
+		local text = Live.settingsCanonical(seq, "2027-01-01T00:00:00.000Z", body)
+		local signature = sign(seed, text)
+		return { v = 1, seq = seq, at = "2027-01-01T00:00:00.000Z", body = body, sig = if asFallback then nil else signature, sigF = if asFallback then signature else nil }
+	end
+	-- The record enables exec but only the fallback key signed it: taken (the key asset isn't in), not main-verified.
+	settingsStored = settingsRecord(5, fallbackSeed, true)
+	Settings.start()
+	local deadline = os.clock() + 2
+	while not Settings.settled() and os.clock() < deadline do
+		task.wait(0.01)
+	end
+	check("e2e setup: the fallback-only settings copy is held, not main-verified", Settings.status().verifiedBy == "sigF" and Settings.mainVerified() == false and not Live.loaded())
+	-- RemoteExec wired like the kernel: config from Settings.field only when Settings.mainVerified(), the Live Signing.
+	RemoteExec.configure({
+		verifyExec = Live.verifyExec,
+		refreshKeys = function()
+			return false, false -- the rate limit (as right after boot)
+		end,
+		keysLoaded = Live.loaded,
+		config = function()
+			if not Settings.mainVerified() then
+				return nil
+			end
+			local ok, backend = Settings.field("backend")
+			return if ok and typeof(backend) == "table" then backend.exec else nil
+		end,
+	})
+	offset += 61
+	local answer = exec(req("return 'e2e'"))
+	check("e2e: key asset not loaded -> keys_pending (not disabled)", refusedWith(answer, "keys_pending"), answer and answer.error)
+	-- The key asset loads (MAIN): the fallback-only copy no longer verifies, nor does the stored record: dropped.
+	liveClock += 1000
+	Live.refresh("boot")
+	deadline = os.clock() + 2
+	while Settings.current() ~= nil and os.clock() < deadline do
+		task.wait(0.01)
+	end
+	answer = exec(req("return 'e2e'"))
+	check("e2e: keys loaded, the fallback-only copy dropped -> disabled", Live.loaded() and Settings.current() == nil and refusedWith(answer, "disabled"), answer and answer.error)
+	-- The record re-signed by MAIN: main-verified, exec runs.
+	settingsStored = settingsRecord(6, MAIN_SEED, false)
+	Settings.refresh(0)
+	answer = exec(req("return 'e2e'"))
+	local result = decoded(answer)
+	check("e2e: a MAIN-signed record -> the snippet runs", Settings.mainVerified() and result ~= nil and result.ok and result.returns[1] == "e2e" and result.signer == MAIN_FP, answer and (answer.error or answer.json))
+	-- Back to the shared test wiring.
+	RemoteExec.configure({
+		verifyExec = Signing.verifyExec,
+		refreshKeys = Signing.refresh,
+		keysLoaded = Signing.loaded,
+		config = function()
+			return execConfig
+		end,
+	})
 end
 
 -- 6. The configure lock (the kernel locks after its live configure) ------------------------------------------------------

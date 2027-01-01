@@ -4,7 +4,10 @@
 -- //      JUMPXEQK*, and the loop PREP ops FORNPREP / FORGPREP* and CMPPROTO, with D < 0), on top of JUMPBACK, JUMPX,
 -- //      the loop ops and calls, so hand-edited signed bytecode can't loop around the interrupt budget;
 -- //   2. luau_deserialize refuses counts and lengths the remaining bytes can't hold ("bad bytecode: ...") instead of
--- //      allocating tables for them (table.create with an absurd size).
+-- //      allocating tables for them (table.create with an absurd size), and line info for a function without
+-- //      instructions (its interval count would underflow to 2^32);
+-- //   3. BREAK runs the interrupt hook and is refused ("bad bytecode") when no breakHook is set (a BREAK whose original
+-- //      opcode is BREAK would otherwise spin forever).
 -- // Environment changes in the VM are not supposed to alter the behaviour of the VM so we localise globals beforehand
 local type = type
 local pcall = pcall
@@ -614,7 +617,14 @@ local function luau_deserialize(bytecode, luau_settings)
 		if lineinfoenabled then
 			local linegaplog2 = readByte()
 
+			-- TypeTorch: sizecode 0 would underflow `intervals` to 2^32; and the line info must fit the bytes left.
+			if sizecode == 0 then
+				error("bad bytecode: line info for a function without instructions", 0)
+			end
 			local intervals = bit32_rshift((sizecode - 1), linegaplog2) + 1
+			if sizecode + intervals * 4 > buffer_len(stream) - cursor then
+				error("bad bytecode: line info is larger than the bytecode", 0)
+			end
 
 			local lineinfo = table_create(sizecode)
 			local abslineinfo = table_create(intervals)
@@ -814,6 +824,14 @@ local function luau_load(module, env, luau_settings)
 				if op == 0 then --[[ NOP ]]
 					--// Do nothing
 				elseif op == 1 then --[[ BREAK ]]
+					-- TypeTorch: without a debugger a BREAK re-runs its own original opcode, and a BREAK whose original is
+					-- BREAK spins forever: count it against the budget, and refuse it when nobody set a breakHook.
+					if interruptHook then
+						interruptHook(stack, debugging, proto, module, upvals)
+					end
+					if not breakHook then
+						error("bad bytecode: BREAK without a debugger", 0)
+					end
 					if breakHook then
 						local results = table_pack(breakHook(stack, debugging, proto, module, upvals))
 						

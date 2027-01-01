@@ -57,9 +57,10 @@ settings, fleet and alerts, cross-server messages, loading screens, Studio testi
   [rbx-cryptography](https://github.com/daily3014/rbx-cryptography) 3.1.4 (MIT, daily3014), see its `LICENSE`.
 - `src/server/vendor/fiu/`: the [Fiu](https://github.com/TheGreatSageEqualToHeaven/Fiu) Luau bytecode interpreter (MIT,
   TheGreatSageEqualToHeaven), `Source.lua` at commit `fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b` as `Fiu.luau`, see its
-  `LICENSE`, with two hardening changes listed in its header (plans/37 v2: the interrupt hook on every taken backward
-  jump, including the loop PREP ops and CMPPROTO; the deserializer refuses counts larger than the bytecode). 0.6.0 remote exec (`RemoteExec`, plans/37) runs
-  signed bytecode in it (no `loadstring`); update it only to another pinned commit, re-apply those two changes and
+  `LICENSE`, with three hardening changes listed in its header (plans/37 v2: the interrupt hook on every taken backward
+  jump, including the loop PREP ops and CMPPROTO; the deserializer refuses counts larger than the bytecode and line info
+  for a function without instructions; BREAK counts as an interrupt and is refused without a debugger). 0.6.0 remote exec (`RemoteExec`, plans/37) runs
+  signed bytecode in it (no `loadstring`); update it only to another pinned commit, re-apply those changes and
   re-run `scripts/test-remote-exec.luau`.
 - The npm package ships `src`, `scripts/check.luau`, `place.project.json`, `rokit.toml`, `README.md` and `LICENSE`
   (no tests or smoke vectors).
@@ -452,7 +453,8 @@ under "Owners and owner switches" below.
   - Off unless the signed settings say `backend.exec = { enabled = true, rules = { "dev" } }` (add `"prod"` for
     prod-rules servers), read only from a settings copy a main key verified and that still verifies (not one the
     fallback key alone took before the key asset loaded, nor one flagged unverified after a key change).
-  - Checks in order, each a refusal code: `disabled`, `rules`, `bad_request`, `wrong_job`, `rules_mismatch` (the signed
+  - Checks in order, each a refusal code: `disabled` (`keys_pending` instead while the key asset hasn't loaded here,
+    since `backend.exec` is read only from a main-key-verified settings copy), `rules`, `bad_request`, `wrong_job`, `rules_mismatch` (the signed
     rules aren't this server's effective rules), `expired` / `too_far` (exp at most 180 s ahead), `replay` (last 256
     ids), `hash`, `keys_pending` (the key asset hasn't loaded here yet), `signature` (one key asset re-read), `busy` (one
     at a time), `rate_limited` (6 a minute). A refusal is the answer `{ ok = false, error = "<code>", signer? }`;

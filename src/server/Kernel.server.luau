@@ -1549,6 +1549,15 @@ do -- scoped: the main chunk is near Luau's 200-local limit
 		return entry.secret, entry.why
 	end
 
+	-- 0.6.0 (plans/37 v2): RemoteExec.heartbeat, captured now (before any payload runs) for the heartbeat's `xr`.
+	local execHeartbeat = nil
+	do
+		local execModule = script.Parent:FindFirstChild("RemoteExec")
+		local okModule, module = pcall(function()
+			return if execModule then require(execModule) else nil
+		end)
+		execHeartbeat = if okModule and typeof(module) == "table" and typeof(module.heartbeat) == "function" then module.heartbeat else nil
+	end
 	Fleet.configure({
 		http = Budget.wrap(HttpService, "kernel", "http", "fleet"), -- 0.4.0: counted for the budget view
 		jobId = game.JobId,
@@ -1581,12 +1590,9 @@ do -- scoped: the main chunk is near Luau's 200-local limit
 			-- 0.6.0 (plans/37 v2): `rules` = this server's effective rules ("dev" | "prod"; a dev branch running a
 			-- prod-channel artifact is "prod"), so the CLI signs the right tier; `xr` = remote exec runs on this server
 			-- (omitted while 0; `x` stays the A/B experiment flag).
-			local execModule = script.Parent:FindFirstChild("RemoteExec")
 			local execBeat = nil
-			if execModule then
-				local okBeat, beat = pcall(function()
-					return require(execModule).heartbeat()
-				end)
+			if execHeartbeat then
+				local okBeat, beat = pcall(execHeartbeat)
 				execBeat = if okBeat and typeof(beat) == "table" then beat else nil
 			end
 			return {
